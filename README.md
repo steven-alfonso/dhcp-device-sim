@@ -25,7 +25,7 @@ Every subcommand supports `--help` and a safe `--dry-run`. Run the repo-local ex
 ./dhcp-sim macvlan --help
 ```
 
-Output defaults to aligned ASCII tables. Machine-readable per-client results are written separately with `--json-out`.
+Output defaults to aligned ASCII tables. Machine-readable per-client results are written separately with `--json-out`. The commands are `raw`, `perfdhcp`, and `macvlan <up|down|status>`; `help`, `-h`, and `--help` print top-level usage. An unknown command, or running with no command, exits `2`.
 
 ### Raw Python simulator
 
@@ -48,11 +48,28 @@ sudo ./dhcp-sim raw --iface eth0 --count 300 --quiet
 sudo ./dhcp-sim raw --iface eth0 --count 100 --no-client-id
 ```
 
-Useful options: `--base-mac`, `--start-index`, `--timeout`, `--retries`, `--seed`, `--no-broadcast`, `--rate 0` (unlimited), `--progress-interval SECONDS` (default `1.0`; `0` disables live progress), `--quiet`. `--count` accepts 1 through 1000. `--dry-run` prints a configuration table, a bounded sample-client table, and the `first_mac=`/`last_mac=`/`discover_frame=` lines.
+#### `dhcp-sim raw` arguments
 
-Exit codes: `0` when every client gets a lease, `1` when any client fails, `2` for invalid arguments, an unwritable `--json-out` path, or a socket setup error.
+| Argument | Default | Details |
+| --- | --- | --- |
+| `--iface IFACE` | `eth0` | Interface to send raw Ethernet frames from. Must be non-empty. |
+| `--count N` | `300` | Number of simulated clients. Integer from `1` through `1000`. |
+| `--base-mac MAC` | `02:00:00:00:00:00` | Six colon-separated two-digit hex octets. Must be locally administered unicast (`02:...`); the generated range from start index through start index + count − 1 must stay local/unicast and not overflow 48 bits. |
+| `--start-index N` | `1` | First client index. Integer from `1` through `16777215`; the last index may not exceed `16777215`. MAC is `base MAC + index`. |
+| `--no-client-id` | off | Omit DHCP option 61 from Discover and Request. By default each client sends option 61 as `0x01` followed by its MAC. |
+| `--no-broadcast` | off | Clear the DHCP broadcast flag (default sets `0x8000`). Broadcast responses are easiest to capture; without the flag the interface may need promiscuous mode for unicast replies. |
+| `--rate RATE` | `50.0` | Clients started per second. Non-negative finite number; `0` means unlimited. |
+| `--timeout TIMEOUT` | `2.0` | Seconds to wait for each Offer or Ack before retrying or timing out. Must be finite and positive. |
+| `--retries N` | `2` | Retries per phase (Discover and Request) after the first attempt. Non-negative integer; total attempts per phase are at most `N + 1`. |
+| `--seed N` | none | Non-negative integer seed for repeatable transaction IDs. Without it, random transaction IDs are generated. |
+| `--json-out PATH` | none | Write per-client JSON report. Parent directories are created; the path is validated before sending traffic. An unwritable path or directory exits `2`. |
+| `--progress-interval SECONDS` | `1.0` | Seconds between live progress tables. Non-negative finite number; `0` disables live progress. |
+| `--quiet` | off | Suppress live progress tables. The final summary still prints. |
+| `--dry-run` | off | Do not open a socket or send traffic. Prints a configuration table, bounded sample clients (all if `count` ≤ 5, otherwise first 2 and last 3), and `first_mac=`, `last_mac=`, `discover_frame=` lines; exits `0`. |
 
-Result statuses in JSON: `ok`, `timeout`, `nak`, `bad_offer`, `send_error`. The JSON file has a `summary` object and a `clients` array with index, MAC, IP, server ID, lease time, attempts, latency, and error text. ACKs that do not match the offered IP and selected server ID are ignored, and a failed initial send is recorded as a per-client `send_error`. Human-readable tables do not change the JSON shape.
+`--dry-run` does not require root, an interface, or network access. A real run needs root or `CAP_NET_RAW`. Exit codes are `0` when every client gets a lease, `1` when any client fails, and `2` for invalid arguments, an unwritable `--json-out` path, or socket setup failure.
+
+Result statuses in JSON are `ok`, `timeout`, `nak`, `bad_offer`, and `send_error`. The JSON file has a `summary` object and a `clients` array with index, MAC, IP, server ID, lease time, attempts, latency, and error text. ACKs that do not match the offered IP and selected server ID are ignored; an initial send failure is recorded as a per-client `send_error` and does not abort the run. Human-readable tables do not change the JSON shape.
 
 ### perfdhcp wrapper
 
@@ -67,7 +84,22 @@ sudo ./dhcp-sim perfdhcp --server 192.0.2.10 --iface eth0 --clients 300 --rate 5
   --initial-only --mac-list macs.txt --scenario avalanche
 ```
 
-The wrapper passes `--clients` (1-1000), `--exchanges`, `--rate`, `--interval`, `--mac-list`, `--initial-only`, and `--scenario` to the matching `perfdhcp` flags; the generated argv matches the requested values. For templates or other `perfdhcp` features not exposed here, use `perfdhcp` directly and follow its documentation; verify flag behavior against the `perfdhcp` version installed on the test host.
+#### `dhcp-sim perfdhcp` arguments
+
+| Argument | Default | Details |
+| --- | --- | --- |
+| `--server ADDR` | required | DHCP server address. Must match `[A-Za-z0-9_.:]` followed by `[A-Za-z0-9_.:-]*`; a leading `-` or whitespace is rejected. Appended as the final positional argument to `perfdhcp`. |
+| `--iface IFACE` | `eth0` | Outbound interface. Allowed characters are letters, digits, `_`, `.`, `:`, and `-`; passed as `-l IFACE`. |
+| `--clients N` | `300` | Simulated clients. Integer from `1` through `1000`; passed as `-R N`. |
+| `--exchanges N` | value of `--clients` | Total exchanges. Positive integer; passed as `-n N`. |
+| `--rate N` | `50` | Exchanges per second. Positive integer; passed as `-r N`. |
+| `--interval N` | `5` | Report interval in seconds. Positive integer; passed as `-t N`. |
+| `--mac-list FILE` | none | MAC list file passed as `-M FILE`. For a real run the file must exist and be readable; dry-run skips the read check. |
+| `--initial-only` | off | Send only Discover/Offer, passed as `-i`. |
+| `--scenario NAME` | none | `basic` or `avalanche`; passed as `--scenario NAME` only when supplied. |
+| `--dry-run` | off | Print the configuration table and exact `+ perfdhcp ...` command without checking for `perfdhcp` or executing it; exits `0`. |
+
+The wrapper prints its configuration table before running. Missing or invalid arguments exit `2`; if `perfdhcp` is not on `PATH`, it prints an error and exits `2`. Otherwise it replaces itself with `perfdhcp`, so the final exit status is `perfdhcp`'s status. The wrapper passes `--clients`, `--exchanges`, `--rate`, `--interval`, `--mac-list`, `--initial-only`, and `--scenario` to the matching `perfdhcp` flags; the generated argv matches the requested values. For templates or other `perfdhcp` features not exposed here, use `perfdhcp` directly and follow its documentation; verify flag behavior against the `perfdhcp` version installed on the test host.
 
 ### macvlan and network namespaces
 
@@ -84,13 +116,28 @@ sudo ./dhcp-sim macvlan status --count 300 --prefix lab
 sudo ./dhcp-sim macvlan down --count 300 --prefix lab
 ```
 
-`up` checks for existing namespaces and leftover host interfaces before creating anything, validates the selected DHCP client binary, starts clients in the background (bounded by a 60 second timeout), waits for them, and exits `1` if any client fails. Partial `up` failures roll back namespaces, links, and client processes created by that run. It prints configuration and bounded creation progress tables, a waiting notice, and a summary with created/leased/failed counts. `--client none` creates namespaces without running a DHCP client. `--client auto` requires `dhclient` or `udhcpc`; use `--client none` explicitly for namespaces only.
+#### `dhcp-sim macvlan` arguments
 
-`status` prints a table with columns `namespace`, `interface`, `mac`, `ipv4`, and `state` (`leased`, `no-lease`, or `missing-iface`) plus summary counts. Multiple IPv4 addresses are comma-separated. The MAC column is derived from `--base-mac`/`--start-index`, so pass the same values used with `up`.
+The positional action must be `up`, `down`, or `status`. Namespaces are named `<prefix><index>` and interfaces `mv<index>`.
 
-`down` sends SIGTERM, escalates to SIGKILL after a short wait, deletes matching namespaces, removes leftover host-side `mv<N>` interfaces, and reports removed/not-found counts with a bounded sample table of removed clients.
+| Argument | Default | Details |
+| --- | --- | --- |
+| `action` | required | `up` creates clients, `down` removes them and leftover host interfaces, `status` reports namespace/IPv4 state. |
+| `--count N` | `300` | Number of clients. Integer from `1` through `1000`. |
+| `--parent IFACE` | `eth0` | Physical parent interface for macvlan links. Allowed characters are letters, digits, `_`, `.`, `:`, and `-`; must exist for a real `up`. |
+| `--prefix PREFIX` | `dhcpsim` | Namespace name prefix. Must start with a letter, digit, or underscore and contain only letters, digits, `.`, `_`, or `-`. |
+| `--start-index N` | `1` | First client index. Integer from `1` through `16777215`; last index may not exceed `16777215`. |
+| `--base-mac MAC` | `02:00:00:00:00:00` | Locally administered unicast base MAC. The entire generated range must stay local/unicast and may not carry into a different first octet or overflow 48 bits. |
+| `--client NAME` | `auto` | `dhclient`, `udhcpc`, `none`, or `auto`. Applies to `up` (and its dry-run plan). `auto` picks `dhclient`, then `udhcpc`; a real `up` exits `2` if neither is found. Use `none` to create namespaces without starting DHCP clients. |
+| `--dry-run` | off | Print configuration, a bounded plan table, summary counts, and commands without root, interfaces, or tool checks; exits `0`. Detailed command lines are capped at the first 5 clients and an omitted-count note is printed for larger runs. |
 
-`--dry-run` is safe without root or interfaces: it prints the configuration table, a bounded sample plan table, summary counts, and the commands that would run, capping detailed command output at the first 5 clients for large counts.
+`up` requires root. Before creating anything it checks for existing namespaces and leftover host interfaces, validates the parent interface, and, when a DHCP client is enabled, checks the selected client binary and `timeout`. It creates each namespace/link, starts `dhclient -1` or `udhcpc -n -q` in the background with a 60 second timeout, prints bounded creation progress, then waits and prints a summary with created/leased/failed counts. Partial setup failures roll back namespaces, links, and client processes created by that run. It exits `0` on success (including `--client none`), `1` if any client fails or a setup command fails, and `2` for invalid arguments or failed preflight checks.
+
+`status` requires root and prints a table with columns `namespace`, `interface`, `mac`, `ipv4`, and `state` (`leased`, `no-lease`, or `missing-iface`) plus summary counts (`namespaces`, `leased`, `no_lease`, `missing_iface`, `missing_ns`). Multiple IPv4 addresses are comma-separated. The MAC column is derived from `--base-mac`/`--start-index`, so pass the same values used with `up`.
+
+`down` requires root. It sends SIGTERM to processes in each matching namespace, waits briefly, escalates to SIGKILL, deletes matching namespaces, and removes leftover host-side `mv<N>` interfaces. It prints removed/not-found counts plus a bounded sample table of removed clients, and exits `1` if a deletion command fails (`0` otherwise).
+
+`--dry-run` is safe without root or interfaces: it prints the configuration table, a bounded sample plan table, summary counts, and the commands that would run.
 
 macvlan requires wired Ethernet. Normal Wi-Fi will not pass many MACs through one association. The switch port sees hundreds of MACs from one port, so port security, DHCP snooping, broadcast storm control, or 802.1X may block or disable it. That behavior is worth observing on a deliberately configured test port.
 
@@ -114,6 +161,16 @@ The first two send raw frames with spoofed MACs and do not configure IP addresse
 - Test DHCP relay paths with relay agents in the path when validating option 82, giaddr, or routed deployments.
 - Clear test leases or wait for expiry between runs so repeated runs measure the same starting state.
 
+## Screenshots
+
+Dry-run terminal screenshots are in `docs/screenshots/`:
+
+- `01-raw-dry-run.png`
+- `02-perfdhcp-dry-run.png`
+- `03-macvlan-up-dry-run.png`
+- `04-macvlan-status-dry-run.png`
+- `05-macvlan-down-dry-run.png`
+
 ## Development and verification
 
 Run the tests from the repository root. They do not require root, a live network, or external Python packages.
@@ -134,4 +191,5 @@ The tests cover MAC generation and caps, DHCP frame encoding/decoding including 
 - `lib/perfdhcp.py`: argument validation for the `perfdhcp` wrapper, configuration table, and command construction.
 - `lib/macvlan.py`: macvlan namespace lifecycle, tables, rollback, process cleanup, and status parsing.
 - `tests/test_cli.py`: unit tests, a fake DHCP transport, and mocked macvlan action tests.
+- `docs/screenshots/`: rendered dry-run terminal screenshots.
 - `AGENTS.md`: repo instructions for coding agents.
