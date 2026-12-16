@@ -38,12 +38,14 @@ These checks do not require root, raw sockets, `perfdhcp`, or a live interface. 
 - Keep dependencies to Bash, Python standard library, and optional external commands already wrapped (`perfdhcp`, `dhclient`/`udhcpc`, `ip`). Keep everything reachable through `dhcp-sim`; do not add separate user-facing scripts that duplicate it.
 - Client MACs are deterministic locally administered unicast addresses derived from `base MAC + client index`. Validate the base and index range in both Bash and Python, and keep MACs unique across clients.
 - DHCP parsing faces untrusted wire data: return `None` for malformed frames instead of raising. `decode_options` stops cleanly on truncated options.
-- `dhcp-sim raw` exits `0` only when every client gets a lease, `1` when any client fails, and `2` for invalid configuration or socket setup errors.
-- JSON reports contain top-level `summary` and `clients`; keep statuses explicit (`ok`, `timeout`, `nak`, `bad_offer`, `send_error`) rather than collapsing failures.
+- `dhcp-sim raw` exits `0` only when every client gets a lease, `1` when any client fails, and `2` for invalid configuration, an unwritable JSON path, or socket setup errors. Per-client send failures after setup are `send_error` results, not exit `2`.
+- `dhcp-sim macvlan` exits `0` on success, `1` when any DHCP client fails to get a lease, and `2` for invalid arguments or failed preflight checks. `up` rolls back resources it created on partial failure; `down` cleans namespaces and leftover host interfaces.
+- JSON reports contain top-level `summary` and `clients`; keep statuses explicit (`ok`, `timeout`, `nak`, `bad_offer`, `send_error`) rather than collapsing failures. ACKs must match the offered IP and selected server ID; mismatched ACKs are ignored.
+- Every subcommand caps simulated clients at 1000 per run (raw `--count`, perfdhcp `--clients`, macvlan `--count`). Validate numeric arguments with bounded patterns before Bash arithmetic so oversized values cannot wrap. Bash and Python MAC generation must agree, including rejecting ranges that carry into a non-local or multicast first octet.
 - Preserve the single-command contract: `dhcp-sim <raw|perfdhcp|macvlan> ...`. New simulation modes belong behind this CLI unless the operator asks to split them out.
 
 ## Making changes
 
 When changing wire behavior, add or update packet tests in `PacketTests` and an end-to-end case through `FakeDhcpServer` when the DORA state machine changes. When adding or changing a CLI flag, add a dry-run test and update the relevant help text and README. When changing report fields, update `FleetReport`, the JSON shape test, and README's status/field description.
 
-Known gaps: the Python simulator supports DHCPv4 DORA only (no release/renew, no DHCPv6); `macvlan` is wired-only and leaves namespaces until `down`; `--no-broadcast` may need the interface in promiscuous mode to capture unicast replies; the `perfdhcp` wrapper exposes only a subset of `perfdhcp` options.
+Known gaps: the Python simulator supports DHCPv4 DORA only (no release/renew, no DHCPv6); `macvlan` is wired-only and leaves namespaces until `down`; `--no-broadcast` may need the interface in promiscuous mode to capture unicast replies; the `perfdhcp` wrapper exposes only a subset of `perfdhcp` options. The `macvlan` rollback and process-cleanup paths require root and a lab interface, so unit tests cover only the dry-run and validation behavior.

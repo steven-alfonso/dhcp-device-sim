@@ -3,6 +3,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -17,13 +18,44 @@ CLI = str(ROOT / "dhcp-sim")
 class FakeDhcpServer:
     """In-memory transport that answers DORA exchanges and advances a fake clock."""
 
-    def __init__(self, answer: bool = True, server_ip: str = "192.0.2.1") -> None:
+    def __init__(
+        self,
+        answer: bool = True,
+        server_ip: str = "192.0.2.1",
+        bad_acks: tuple[str, ...] = (),
+        answer_requests: bool = True,
+    ) -> None:
         self.answer = answer
         self.server_ip = server_ip
+        self.bad_acks = bad_acks
+        self.answer_requests = answer_requests
         self.server_mac = bytes.fromhex("0200000000fe")
         self.time = 0.0
         self.queue: list[bytes] = []
         self.sent: list[dict] = []
+
+    def _queue_reply(self, parsed: dict, message_type: int, yiaddr: str, server_ip: str | None = None) -> None:
+        options = [
+            (fleet.OPT_MESSAGE_TYPE, bytes([message_type])),
+            (fleet.OPT_SERVER_ID, socket.inet_aton(server_ip or self.server_ip)),
+            (fleet.OPT_LEASE_TIME, struct.pack("!I", 3600)),
+            (fleet.OPT_SUBNET_MASK, socket.inet_aton("255.255.255.0")),
+        ]
+        reply = fleet.build_frame(
+            src_mac=self.server_mac,
+            dst_mac=fleet.BROADCAST_MAC,
+            src_ip=self.server_ip,
+            dst_ip=fleet.BROADCAST_IP,
+            sport=67,
+            dport=68,
+            op=2,
+            xid=parsed["xid"],
+            flags=parsed["flags"],
+            chaddr=parsed["chaddr"][:6],
+            options=options,
+            yiaddr=yiaddr,
+        )
+        self.queue.append(reply)
 
     def clock(self) -> float:
         return self.time
@@ -44,30 +76,17 @@ class FakeDhcpServer:
         message_type = parsed["message_type"]
         if message_type not in (fleet.MSG_DISCOVER, fleet.MSG_REQUEST):
             return
+        if message_type == fleet.MSG_REQUEST and not self.answer_requests:
+            return
         client_num = parsed["chaddr"][5]
         offered = f"192.0.2.{client_num}"
         reply_type = fleet.MSG_OFFER if message_type == fleet.MSG_DISCOVER else fleet.MSG_ACK
-        options = [
-            (fleet.OPT_MESSAGE_TYPE, bytes([reply_type])),
-            (fleet.OPT_SERVER_ID, socket.inet_aton(self.server_ip)),
-            (fleet.OPT_LEASE_TIME, struct.pack("!I", 3600)),
-            (fleet.OPT_SUBNET_MASK, socket.inet_aton("255.255.255.0")),
-        ]
-        reply = fleet.build_frame(
-            src_mac=self.server_mac,
-            dst_mac=fleet.BROADCAST_MAC,
-            src_ip=self.server_ip,
-            dst_ip=fleet.BROADCAST_IP,
-            sport=67,
-            dport=68,
-            op=2,
-            xid=parsed["xid"],
-            flags=parsed["flags"],
-            chaddr=parsed["chaddr"][:6],
-            options=options,
-            yiaddr=offered,
-        )
-        self.queue.append(reply)
+        if message_type == fleet.MSG_REQUEST:
+            for variant in self.bad_acks:
+                bad_ip = "192.0.2.250" if variant == "yiaddr" else offered
+                bad_server = "192.0.2.99" if variant == "server_id" else self.server_ip
+                self._queue_reply(parsed, reply_type, bad_ip, bad_server)
+        self._queue_reply(parsed, reply_type, offered)
 
 
 class PacketTests(unittest.TestCase):
@@ -85,6 +104,21 @@ class PacketTests(unittest.TestCase):
             fleet.client_mac("00:11:22:33:44:55", 1)
         with self.assertRaises(ValueError):
             fleet.client_mac("03:00:00:00:00:00", 1)
+
+    def test_client_mac_rejects_noncanonical_hex(self) -> None:
+        with self.assertRaises(ValueError):
+            fleet.client_mac("02:00:00:00:00:+1", 1)
+        with self.assertRaises(ValueError):
+            fleet.client_mac(" 2:00:00:00:00:00", 1)
+
+    def test_client_cap_and_mac_range(self) -> None:
+        fleet.FleetConfig(count=1000)
+        with self.assertRaises(ValueError):
+            fleet.FleetConfig(count=1001)
+        with self.assertRaises(ValueError):
+            fleet.FleetConfig(count=2, base_mac="02:ff:ff:ff:ff:ff")
+        with self.assertRaises(ValueError):
+            fleet.FleetConfig(count=1, start_index=0x1000000)
 
     def test_discover_round_trip(self) -> None:
         mac = bytes.fromhex("02000000002a")
@@ -221,6 +255,48 @@ class SimulationTests(unittest.TestCase):
         self.assertEqual(data["clients"][0]["status"], "ok")
         self.assertEqual(data["clients"][0]["ip"], "192.0.2.1")
 
+    def test_initial_send_error_is_per_client_and_continues(self) -> None:
+        class FailingFirstSend(FakeDhcpServer):
+            def __init__(self) -> None:
+                super().__init__()
+                self.failed = False
+
+            def send(self, frame: bytes) -> None:
+                parsed = fleet.parse_dhcp_frame(frame)
+                if parsed is not None and not self.failed and parsed["chaddr"][5] == 1:
+                    self.failed = True
+                    raise OSError("ENOBUFS")
+                super().send(frame)
+
+        server = FailingFirstSend()
+        config = fleet.FleetConfig(count=2, rate=0.0, timeout=0.5, retries=0, seed=3)
+        report = fleet.simulate(config, transport=server, clock=server.clock)
+        self.assertEqual([client.status for client in report.clients], ["send_error", "ok"])
+        self.assertEqual(report.clients[0].error, "ENOBUFS")
+        self.assertEqual(report.clients[1].ip, "192.0.2.2")
+        self.assertEqual(report.summary()["ok"], 1)
+        self.assertEqual(report.summary()["failed"], 1)
+
+    def test_bad_acks_are_ignored_until_matching_ack(self) -> None:
+        server = FakeDhcpServer(bad_acks=("server_id", "yiaddr"))
+        config = fleet.FleetConfig(count=1, rate=0.0, timeout=0.5, retries=0, seed=4)
+        report = fleet.simulate(config, transport=server, clock=server.clock)
+        result = report.clients[0]
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.ip, "192.0.2.1")
+        self.assertEqual(result.server_id, "192.0.2.1")
+        self.assertEqual(result.attempts, 2)
+
+    def test_request_timeout_reports_ack_phase(self) -> None:
+        server = FakeDhcpServer(answer_requests=False)
+        config = fleet.FleetConfig(count=1, rate=0.0, timeout=1.0, retries=1, seed=5)
+        report = fleet.simulate(config, transport=server, clock=server.clock)
+        result = report.clients[0]
+        self.assertEqual(result.status, "timeout")
+        self.assertEqual(result.attempts, 3)
+        self.assertIn("no ack after 2 attempts", result.error or "")
+        self.assertAlmostEqual(report.duration_s, 2.0, places=3)
+
 
 class CliTests(unittest.TestCase):
     def run_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
@@ -254,6 +330,19 @@ class CliTests(unittest.TestCase):
         result = self.run_cli("raw", "--dry-run", "--count", "0")
         self.assertEqual(result.returncode, 2)
         self.assertIn("count must be at least 1", result.stderr)
+        too_many = self.run_cli("raw", "--dry-run", "--count", "1001")
+        self.assertEqual(too_many.returncode, 2)
+        self.assertIn("count must be at most 1000", too_many.stderr)
+        allowed = self.run_cli("raw", "--dry-run", "--count", "1000")
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertIn("dry-run: 1000 clients", allowed.stdout)
+
+    def test_raw_rejects_unwritable_json_out(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.run_cli("raw", "--iface", "lo", "--count", "1", "--json-out", tmp)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("cannot write JSON report", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
 
     def test_perfdhcp_dry_run(self) -> None:
         result = self.run_cli(
@@ -303,6 +392,14 @@ class CliTests(unittest.TestCase):
         bad_rate = self.run_cli("perfdhcp", "--dry-run", "--server", "192.0.2.10", "--rate", "0")
         self.assertEqual(bad_rate.returncode, 2)
         self.assertIn("--rate", bad_rate.stderr)
+        too_many = self.run_cli("perfdhcp", "--dry-run", "--server", "192.0.2.10", "--clients", "1001")
+        self.assertEqual(too_many.returncode, 2)
+        self.assertIn("--clients must be between 1 and 1000", too_many.stderr)
+        option_like = self.run_cli("perfdhcp", "--dry-run", "--server", "-h")
+        self.assertEqual(option_like.returncode, 2)
+        self.assertIn("invalid --server", option_like.stderr)
+        at_limit = self.run_cli("perfdhcp", "--dry-run", "--server", "192.0.2.10", "--clients", "1000")
+        self.assertEqual(at_limit.returncode, 0, at_limit.stderr)
 
     def test_macvlan_up_down_status_dry_run(self) -> None:
         up = self.run_cli(
@@ -342,6 +439,44 @@ class CliTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 2)
         self.assertIn("locally administered", result.stderr)
+
+    def test_macvlan_rejects_overflow_and_excess_counts(self) -> None:
+        overflow = self.run_cli(
+            "macvlan", "up", "--dry-run", "--count", "2", "--client", "none", "--base-mac", "02:ff:ff:ff:ff:ff"
+        )
+        self.assertEqual(overflow.returncode, 2)
+        self.assertIn("first MAC octet", overflow.stderr)
+        for args in (
+            ["--count", "18446744073709551616"],
+            ["--count", "1", "--start-index", "18446744073709551616"],
+            ["--count", "1001"],
+        ):
+            result = self.run_cli("macvlan", "up", "--dry-run", "--client", "none", *args)
+            self.assertEqual(result.returncode, 2, args)
+        start_overflow = self.run_cli(
+            "macvlan", "up", "--dry-run", "--client", "none", "--count", "2", "--start-index", "16777215"
+        )
+        self.assertEqual(start_overflow.returncode, 2)
+        self.assertIn("client index range exceeds", start_overflow.stderr)
+        at_limit = self.run_cli("macvlan", "up", "--dry-run", "--client", "none", "--count", "1000")
+        self.assertEqual(at_limit.returncode, 0, at_limit.stderr)
+
+    def test_macvlan_rejects_dash_prefix(self) -> None:
+        result = self.run_cli("macvlan", "status", "--dry-run", "--count", "1", "--prefix", "-bad")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--prefix must start", result.stderr)
+
+    def test_bash_and_python_mac_generation_match(self) -> None:
+        base = "06:11:22:00:00:00"
+        start = 250
+        result = self.run_cli(
+            "macvlan", "up", "--dry-run", "--count", "2", "--client", "none",
+            "--base-mac", base, "--start-index", str(start),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for offset in range(2):
+            expected = fleet.client_mac(base, start + offset)
+            self.assertIn(f"ip link set mv{start + offset} address {expected}", result.stdout)
 
     def test_bash_syntax(self) -> None:
         result = subprocess.run(["bash", "-n", CLI], text=True, capture_output=True, check=False)

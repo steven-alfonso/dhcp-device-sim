@@ -7,6 +7,7 @@ import argparse
 import json
 import math
 import random
+import re
 import select
 import socket
 import struct
@@ -22,6 +23,8 @@ DHCP_MAGIC = b"\x63\x82\x53\x63"
 BROADCAST_MAC = b"\xff" * 6
 BROADCAST_IP = "255.255.255.255"
 ZERO_IP = "0.0.0.0"
+MAX_CLIENTS = 1000
+MAX_CLIENT_INDEX = 0xFFFFFF
 
 MSG_DISCOVER = 1
 MSG_OFFER = 2
@@ -43,14 +46,11 @@ PARAMETER_LIST = bytes([OPT_SUBNET_MASK, OPT_ROUTER, 6, OPT_LEASE_TIME])
 
 def mac_to_int(text: str) -> int:
     parts = text.split(":")
-    if len(parts) != 6 or any(len(part) != 2 for part in parts):
+    if len(parts) != 6 or any(re.fullmatch(r"[0-9A-Fa-f]{2}", part) is None for part in parts):
         raise ValueError(f"invalid MAC address: {text!r}")
-    try:
-        value = 0
-        for part in parts:
-            value = (value << 8) | int(part, 16)
-    except ValueError as exc:
-        raise ValueError(f"invalid MAC address: {text!r}") from exc
+    value = 0
+    for part in parts:
+        value = (value << 8) | int(part, 16)
     return value
 
 
@@ -59,7 +59,7 @@ def int_to_mac(value: int) -> str:
 
 
 def client_mac(base_mac: str, index: int) -> str:
-    if not 1 <= index <= 0xFFFFFF:
+    if not 1 <= index <= MAX_CLIENT_INDEX:
         raise ValueError("client index must be between 1 and 16777215")
     base = mac_to_int(base_mac)
     first = (base >> 40) & 0xFF
@@ -337,9 +337,11 @@ class FleetConfig:
             raise ValueError("interface must not be empty")
         if self.count < 1:
             raise ValueError("count must be at least 1")
-        if self.start_index < 1:
-            raise ValueError("start index must be at least 1")
-        if self.start_index + self.count - 1 > 0xFFFFFF:
+        if self.count > MAX_CLIENTS:
+            raise ValueError(f"count must be at most {MAX_CLIENTS}")
+        if self.start_index < 1 or self.start_index > MAX_CLIENT_INDEX:
+            raise ValueError("start index must be between 1 and 16777215")
+        if self.start_index + self.count - 1 > MAX_CLIENT_INDEX:
             raise ValueError("client index range exceeds 16777215")
         if not math.isfinite(self.rate) or self.rate < 0:
             raise ValueError("rate must be zero or a positive number")
@@ -350,6 +352,7 @@ class FleetConfig:
         if self.seed is not None and self.seed < 0:
             raise ValueError("seed must be zero or positive")
         client_mac(self.base_mac, self.start_index)
+        client_mac(self.base_mac, self.start_index + self.count - 1)
 
 
 @dataclass
@@ -416,9 +419,14 @@ class Transport(Protocol):
 
 class PacketSocket:
     def __init__(self, iface: str) -> None:
-        self.sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ALL))
-        self.sock.bind((iface, 0))
-        self.sock.setblocking(False)
+        sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ALL))
+        try:
+            sock.bind((iface, 0))
+            sock.setblocking(False)
+        except OSError:
+            sock.close()
+            raise
+        self.sock = sock
 
     def send(self, frame: bytes) -> None:
         self.sock.send(frame)
@@ -516,17 +524,19 @@ def simulate(
                     ),
                 )
         elif item.state == "request" and message_type == MSG_ACK:
+            ack_server_id = _ipv4(options.get(OPT_SERVER_ID))
+            if ack_server_id != item.server_id or item.offered_ip is None or parsed["yiaddr"] != item.offered_ip:
+                return
             lease_raw = options.get(OPT_LEASE_TIME)
             lease_time = struct.unpack("!I", lease_raw)[0] if lease_raw is not None and len(lease_raw) == 4 else None
-            ip = parsed["yiaddr"] if parsed["yiaddr"] != ZERO_IP else item.offered_ip
             finish(
                 item,
                 ClientResult(
                     index=item.plan.index,
                     mac=item.plan.mac,
                     status="ok",
-                    ip=ip,
-                    server_id=item.server_id,
+                    ip=parsed["yiaddr"],
+                    server_id=ack_server_id,
                     lease_time=lease_time,
                     attempts=item.total_attempts,
                     latency_ms=round((now - item.started_at) * 1000, 3),
@@ -556,7 +566,7 @@ def simulate(
                     client_id=config.client_id,
                     broadcast=config.broadcast,
                 )
-                pending[plan.xid] = _Pending(
+                item = _Pending(
                     plan=plan,
                     state="discover",
                     phase_attempts=1,
@@ -565,7 +575,19 @@ def simulate(
                     deadline=now + config.timeout,
                     started_at=now,
                 )
-                transport.send(frame)
+                try:
+                    transport.send(frame)
+                except OSError as exc:
+                    results[plan.index] = ClientResult(
+                        index=plan.index,
+                        mac=plan.mac,
+                        status="send_error",
+                        attempts=1,
+                        latency_ms=round((clock() - now) * 1000, 3),
+                        error=str(exc),
+                    )
+                else:
+                    pending[plan.xid] = item
                 launched += 1
                 if config.rate > 0:
                     next_spawn += interval
@@ -629,13 +651,26 @@ def simulate(
     return FleetReport(clients=ordered, duration_s=max(0.0, clock() - start_time))
 
 
+def prepare_json_output(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_dir():
+        raise IsADirectoryError(f"{path} is a directory")
+    with path.open("a", encoding="utf-8"):
+        pass
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dhcp-sim raw",
         description="Simulate DHCPv4 clients from one interface using raw Ethernet frames.",
     )
     parser.add_argument("--iface", default="eth0", help="interface to send from (default: eth0)")
-    parser.add_argument("--count", type=int, default=300, help="number of simulated clients (default: 300)")
+    parser.add_argument(
+        "--count",
+        type=int,
+        default=300,
+        help=f"number of simulated clients, 1-{MAX_CLIENTS} (default: 300)",
+    )
     parser.add_argument("--base-mac", default="02:00:00:00:00:00", help="locally administered base MAC")
     parser.add_argument("--start-index", type=int, default=1, help="first client index (default: 1)")
     parser.add_argument("--no-client-id", dest="client_id", action="store_false", help="omit DHCP option 61")
@@ -679,6 +714,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"discover_frame={frame.hex()}")
         return 0
 
+    if args.json_out is not None:
+        try:
+            prepare_json_output(args.json_out)
+        except OSError as exc:
+            print(f"error: cannot write JSON report {args.json_out}: {exc}", file=sys.stderr)
+            return 2
+
     try:
         report = simulate(config)
     except OSError as exc:
@@ -693,8 +735,11 @@ def main(argv: list[str] | None = None) -> int:
     for status, count in sorted(summary["failures_by_status"].items()):
         print(f"  {status}: {count}")
     if args.json_out is not None:
-        args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(json.dumps(report.to_dict(), indent=2) + "\n")
+        try:
+            args.json_out.write_text(json.dumps(report.to_dict(), indent=2) + "\n")
+        except OSError as exc:
+            print(f"error: cannot write JSON report {args.json_out}: {exc}", file=sys.stderr)
+            return 2
     return 0 if summary["failed"] == 0 else 1
 
 

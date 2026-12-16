@@ -1,6 +1,6 @@
 # dhcp-device-sim
 
-Simulate hundreds of DHCP clients from one Linux host to validate DHCP changes and see how far a lab network or server can scale. One CLI, `dhcp-sim`, wraps three approaches: a Python raw-frame DORA simulator, ISC Kea `perfdhcp`, and full network-namespace clients on macvlan interfaces.
+Simulate up to 1000 DHCP clients from one Linux host to validate DHCP changes and see how far a lab network or server can scale. One CLI, `dhcp-sim`, wraps three approaches: a Python raw-frame DORA simulator, ISC Kea `perfdhcp`, and full network-namespace clients on macvlan interfaces. Every subcommand rejects more than 1000 clients per run with exit code `2`.
 
 Use this only on an isolated test VLAN and a DHCP scope you control. Hundreds of simulated clients can exhaust a real pool, trip DHCP snooping or port security, and look like an attack to monitoring.
 
@@ -38,11 +38,11 @@ sudo ./dhcp-sim raw --iface eth0 --count 300 --rate 50 --json-out results/run.js
 sudo ./dhcp-sim raw --iface eth0 --count 100 --no-client-id
 ```
 
-Useful options: `--base-mac`, `--start-index`, `--timeout`, `--retries`, `--seed`, `--no-broadcast`, `--rate 0` (unlimited).
+Useful options: `--base-mac`, `--start-index`, `--timeout`, `--retries`, `--seed`, `--no-broadcast`, `--rate 0` (unlimited). `--count` accepts 1 through 1000.
 
-Exit codes: `0` when every client gets a lease, `1` when any client fails, `2` for invalid arguments or an interface/socket error.
+Exit codes: `0` when every client gets a lease, `1` when any client fails, `2` for invalid arguments, an unwritable `--json-out` path, or an interface/socket error.
 
-Result statuses in JSON: `ok`, `timeout`, `nak`, `bad_offer`, `send_error`. The JSON file has a `summary` object and a `clients` array with index, MAC, IP, server ID, lease time, attempts, latency, and error text.
+Result statuses in JSON: `ok`, `timeout`, `nak`, `bad_offer`, `send_error`. The JSON file has a `summary` object and a `clients` array with index, MAC, IP, server ID, lease time, attempts, latency, and error text. ACKs that do not match the offered IP and selected server ID are ignored, and a failed initial send is recorded as a per-client `send_error`.
 
 ### perfdhcp wrapper
 
@@ -57,7 +57,7 @@ sudo ./dhcp-sim perfdhcp --server 192.0.2.10 --iface eth0 --clients 300 --rate 5
   --initial-only --mac-list macs.txt --scenario avalanche
 ```
 
-The wrapper passes `--clients`, `--exchanges`, `--rate`, `--interval`, `--mac-list`, `--initial-only`, and `--scenario` to the matching `perfdhcp` flags. For templates or other `perfdhcp` features not exposed here, use `perfdhcp` directly and follow `perfdhcp` documentation.
+The wrapper passes `--clients` (1-1000), `--exchanges`, `--rate`, `--interval`, `--mac-list`, `--initial-only`, and `--scenario` to the matching `perfdhcp` flags. For templates or other `perfdhcp` features not exposed here, use `perfdhcp` directly and follow `perfdhcp` documentation; verify flag behavior against the `perfdhcp` version installed on the test host.
 
 ### macvlan and network namespaces
 
@@ -74,7 +74,7 @@ sudo ./dhcp-sim macvlan status --count 300 --prefix lab
 sudo ./dhcp-sim macvlan down --count 300 --prefix lab
 ```
 
-`up` uses `dhclient` or `udhcpc`, starts them in the background (bounded by a 60 second timeout), and waits for them to finish. `--client none` creates namespaces without running a DHCP client. `--dry-run` prints the commands without executing them.
+`up` checks for existing namespaces and leftover host interfaces before creating anything, validates the selected DHCP client binary, starts clients in the background (bounded by a 60 second timeout), waits for them, and exits `1` if any client fails to acquire a lease. Partial `up` failures roll back namespaces, links, and client processes created by that run. `--client none` creates namespaces without running a DHCP client. `--client auto` requires `dhclient` or `udhcpc`; use `--client none` explicitly for namespaces only. `down` sends SIGTERM, escalates to SIGKILL after a short wait, deletes the namespaces, and removes any leftover host-side `mv<N>` interfaces. `--dry-run` prints the commands without executing them.
 
 macvlan requires wired Ethernet. Normal Wi-Fi will not pass many MACs through one association. The switch port sees hundreds of MACs from one port, so port security, DHCP snooping, broadcast storm control, or 802.1X may block or disable it. That behavior is worth observing on a deliberately configured test port.
 

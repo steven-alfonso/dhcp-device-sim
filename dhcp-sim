@@ -3,6 +3,40 @@ set -euo pipefail
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
+readonly MAX_CLIENTS=1000
+readonly MAX_CLIENT_INDEX=16777215
+
+rollback_namespaces=()
+rollback_links=()
+rollback_pids=()
+
+rollback_macvlan_up() {
+  local status=$?
+  trap - ERR INT TERM
+  set +e
+  local pid ifname ns
+  if ((${#rollback_pids[@]})); then
+    for pid in "${rollback_pids[@]}"; do
+      kill "$pid" 2>/dev/null || true
+    done
+  fi
+  if ((${#rollback_links[@]})); then
+    for ifname in "${rollback_links[@]}"; do
+      ip link del "$ifname" 2>/dev/null || true
+    done
+  fi
+  if ((${#rollback_namespaces[@]})); then
+    for ns in "${rollback_namespaces[@]}"; do
+      ip netns del "$ns" 2>/dev/null || true
+    done
+  fi
+  rollback_namespaces=()
+  rollback_links=()
+  rollback_pids=()
+  ((status == 0)) && status=1
+  exit "$status"
+}
+
 usage() {
   cat <<'EOF'
 dhcp-sim: simulate many DHCP clients from one Linux host for lab testing
@@ -50,7 +84,7 @@ Wrap perfdhcp to send DHCPv4 DORA exchanges from many simulated clients.
 Options:
   --server ADDR        DHCP server address (required)
   --iface IFACE        Outbound interface (default: eth0)
-  --clients N          Simulated clients, passed as -R (default: 300)
+  --clients N          Simulated clients, 1-1000, passed as -R (default: 300)
   --exchanges N        Total exchanges, passed as -n (default: clients)
   --rate N             Exchanges per second, passed as -r (default: 50)
   --interval N         Report interval seconds, passed as -t (default: 5)
@@ -135,12 +169,13 @@ cmd_perfdhcp() {
   done
 
   [[ -n "$server" ]] || die "perfdhcp requires --server ADDR"
+  [[ "$server" =~ ^[A-Za-z0-9_.:][A-Za-z0-9_.:-]*$ ]] || die "invalid --server value: $server"
   [[ "$iface" =~ ^[A-Za-z0-9_.:-]+$ ]] || die "invalid interface name: $iface"
-  [[ "$clients" =~ ^[1-9][0-9]*$ ]] || die "--clients must be a positive integer"
-  [[ "$rate" =~ ^[1-9][0-9]*$ ]] || die "--rate must be a positive integer"
-  [[ "$interval" =~ ^[1-9][0-9]*$ ]] || die "--interval must be a positive integer"
+  [[ "$clients" =~ ^[1-9][0-9]{0,3}$ ]] && ((clients <= MAX_CLIENTS)) || die "--clients must be between 1 and $MAX_CLIENTS"
+  [[ "$rate" =~ ^[1-9][0-9]{0,8}$ ]] || die "--rate must be a positive integer"
+  [[ "$interval" =~ ^[1-9][0-9]{0,8}$ ]] || die "--interval must be a positive integer"
   exchanges=${exchanges:-$clients}
-  [[ "$exchanges" =~ ^[1-9][0-9]*$ ]] || die "--exchanges must be a positive integer"
+  [[ "$exchanges" =~ ^[1-9][0-9]{0,8}$ ]] || die "--exchanges must be a positive integer"
   if [[ -n "$scenario" && "$scenario" != "basic" && "$scenario" != "avalanche" ]]; then
     die "--scenario must be basic or avalanche"
   fi
@@ -176,7 +211,7 @@ Manage one network namespace and macvlan interface per simulated DHCP client.
 Requires root and a wired parent interface. Existing namespaces are not deleted by 'up'.
 
 Options:
-  --count N            Number of clients (default: 300)
+  --count N            Number of clients, 1-1000 (default: 300)
   --parent IFACE       Physical parent interface (default: eth0)
   --prefix PREFIX      Namespace name prefix (default: dhcpsim)
   --start-index N      First client index (default: 1)
@@ -188,7 +223,7 @@ EOF
 }
 
 namespace_exists() {
-  ip netns list 2>/dev/null | awk '{print $1}' | grep -Fxq "$1"
+  ip netns list 2>/dev/null | awk '{print $1}' | grep -Fxq -- "$1"
 }
 
 cmd_macvlan() {
@@ -258,15 +293,18 @@ cmd_macvlan() {
     esac
   done
 
-  [[ "$count" =~ ^[1-9][0-9]*$ ]] || die "--count must be a positive integer"
-  [[ "$start_index" =~ ^[1-9][0-9]*$ ]] || die "--start-index must be a positive integer"
-  ((start_index + count - 1 <= 16777215)) || die "client index range exceeds 16777215"
-  [[ "$prefix" =~ ^[A-Za-z0-9_.-]+$ ]] || die "--prefix may contain only letters, digits, dot, dash, underscore"
+  [[ "$count" =~ ^[1-9][0-9]{0,3}$ ]] && ((count <= MAX_CLIENTS)) || die "--count must be between 1 and $MAX_CLIENTS"
+  [[ "$start_index" =~ ^[1-9][0-9]{0,7}$ ]] && ((start_index <= MAX_CLIENT_INDEX)) || die "--start-index must be between 1 and $MAX_CLIENT_INDEX"
+  ((start_index + count - 1 <= MAX_CLIENT_INDEX)) || die "client index range exceeds $MAX_CLIENT_INDEX"
+  [[ "$prefix" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || die "--prefix must start with a letter, digit, or underscore and contain only letters, digits, dot, dash, underscore"
   [[ "$parent" =~ ^[A-Za-z0-9_.:-]+$ ]] || die "invalid parent interface: $parent"
   [[ "$base_mac" =~ ^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$ ]] || die "invalid --base-mac: $base_mac"
   local base_int=$((0x${base_mac//:/}))
   local first=$(((base_int >> 40) & 255))
   (((first & 3) == 2)) || die "--base-mac must be locally administered unicast (for example 02:00:00:00:00:00)"
+  local last_int=$((base_int + start_index + count - 1))
+  ((last_int < (1 << 48))) || die "MAC range overflows 48 bits"
+  (((last_int >> 40 & 255) == first)) || die "--base-mac and client range would change the first MAC octet; use a lower base MAC or smaller range"
 
   case "$client" in
     auto)
@@ -275,10 +313,10 @@ cmd_macvlan() {
       elif command -v udhcpc >/dev/null 2>&1; then
         client="udhcpc"
       else
-        client="none"
-        if [[ "$action" == "up" ]]; then
-          printf 'warning: neither dhclient nor udhcpc found; creating namespaces without DHCP clients\n' >&2
+        if [[ "$action" == "up" ]] && ((dry_run == 0)); then
+          die "neither dhclient nor udhcpc found; use --client none to create namespaces without DHCP"
         fi
+        client="none"
       fi
       ;;
     dhclient|udhcpc|none) ;;
@@ -290,11 +328,37 @@ cmd_macvlan() {
     command -v ip >/dev/null 2>&1 || die "ip command not found"
     if [[ "$action" == "up" ]]; then
       ip link show dev "$parent" >/dev/null 2>&1 || die "parent interface not found: $parent"
+      if [[ "$client" != "none" ]]; then
+        command -v "$client" >/dev/null 2>&1 || die "$client not found in PATH; install it or use --client none"
+        command -v timeout >/dev/null 2>&1 || die "timeout command not found"
+      fi
     fi
   fi
 
-  local i idx ns ifname mac_int mac
+  local i idx ns ifname mac_int mac existing_ns check_idx check_ns check_ifname
+  if [[ "$action" == "up" ]] && ((dry_run == 0)); then
+    existing_ns=$(ip netns list 2>/dev/null | awk '{print $1}')
+    for ((i = 0; i < count; i++)); do
+      check_idx=$((start_index + i))
+      check_ns="${prefix}${check_idx}"
+      check_ifname="mv${check_idx}"
+      if grep -Fxq -- "$check_ns" <<< "$existing_ns"; then
+        die "namespace already exists: $check_ns (run 'dhcp-sim macvlan down' first)"
+      fi
+      if ip link show dev "$check_ifname" >/dev/null 2>&1; then
+        die "host interface already exists: $check_ifname (run 'dhcp-sim macvlan down' first)"
+      fi
+    done
+  fi
+
   local -a pids=()
+  local attempt pid alive
+  if [[ "$action" == "up" ]] && ((dry_run == 0)); then
+    rollback_namespaces=()
+    rollback_links=()
+    rollback_pids=()
+    trap 'rollback_macvlan_up' ERR INT TERM
+  fi
   for ((i = 0; i < count; i++)); do
     idx=$((start_index + i))
     ns="${prefix}${idx}"
@@ -324,15 +388,19 @@ cmd_macvlan() {
           fi
         else
           ip netns add "$ns"
+          rollback_namespaces+=("$ns")
           ip link add "$ifname" link "$parent" type macvlan mode bridge
+          rollback_links+=("$ifname")
           ip link set "$ifname" address "$mac"
           ip link set "$ifname" netns "$ns"
           ip netns exec "$ns" ip link set lo up
           ip netns exec "$ns" ip link set "$ifname" up
           if [[ "$client" == "dhclient" ]]; then
             ip netns exec "$ns" timeout 60 dhclient -1 "$ifname" >/dev/null 2>&1 &
+            rollback_pids+=("$!")
           elif [[ "$client" == "udhcpc" ]]; then
             ip netns exec "$ns" timeout 60 udhcpc -n -q -i "$ifname" >/dev/null 2>&1 &
+            rollback_pids+=("$!")
           fi
         fi
         ;;
@@ -340,12 +408,34 @@ cmd_macvlan() {
         if ((dry_run)); then
           printf '+ ip netns pids %q | xargs -r kill\n' "$ns"
           print_cmd ip netns del "$ns"
-        elif namespace_exists "$ns"; then
-          mapfile -t pids < <(ip netns pids "$ns" 2>/dev/null || true)
-          if ((${#pids[@]} > 0)); then
-            kill "${pids[@]}" 2>/dev/null || true
+          print_cmd ip link del "$ifname"
+        else
+          if namespace_exists "$ns"; then
+            mapfile -t pids < <(ip netns pids "$ns" 2>/dev/null || true)
+            if ((${#pids[@]} > 0)); then
+              kill "${pids[@]}" 2>/dev/null || true
+              for attempt in 1 2 3 4 5 6 7 8 9 10; do
+                alive=0
+                for pid in "${pids[@]}"; do
+                  if kill -0 "$pid" 2>/dev/null; then
+                    alive=1
+                    break
+                  fi
+                done
+                ((alive)) || break
+                sleep 0.1
+              done
+              for pid in "${pids[@]}"; do
+                if kill -0 "$pid" 2>/dev/null; then
+                  kill -9 "$pid" 2>/dev/null || true
+                fi
+              done
+            fi
+            ip netns del "$ns"
           fi
-          ip netns del "$ns"
+          if ip link show dev "$ifname" >/dev/null 2>&1; then
+            ip link del "$ifname"
+          fi
         fi
         ;;
       status)
@@ -359,8 +449,28 @@ cmd_macvlan() {
     esac
   done
 
-  if [[ "$action" == "up" && "$client" != "none" ]] && ((dry_run == 0)); then
-    wait || true
+  if [[ "$action" == "up" ]] && ((dry_run == 0)); then
+    trap - ERR INT TERM
+    if [[ "$client" != "none" ]]; then
+      local pid failures=0 started=${#rollback_pids[@]} successes
+      for pid in "${rollback_pids[@]}"; do
+        if wait "$pid"; then
+          :
+        else
+          failures=$((failures + 1))
+        fi
+      done
+      successes=$((started - failures))
+      printf 'macvlan clients: started=%d leased=%d failed=%d\n' "$started" "$successes" "$failures"
+      rollback_namespaces=()
+      rollback_links=()
+      rollback_pids=()
+      ((failures == 0)) || exit 1
+    else
+      rollback_namespaces=()
+      rollback_links=()
+      rollback_pids=()
+    fi
   fi
 }
 
