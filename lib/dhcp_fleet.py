@@ -360,6 +360,13 @@ class FleetConfig:
             raise ValueError("client index range exceeds 16777215")
         if not math.isfinite(self.rate) or self.rate < 0:
             raise ValueError("rate must be zero or a positive number")
+        if self.rate > 0:
+            try:
+                interval = 1.0 / self.rate
+            except OverflowError as exc:
+                raise ValueError("rate is too small") from exc
+            if not math.isfinite(interval):
+                raise ValueError("rate is too small")
         if not math.isfinite(self.timeout) or self.timeout <= 0:
             raise ValueError("timeout must be a positive number")
         if self.retries < 0:
@@ -914,7 +921,7 @@ def simulate(
             if launched < total and config.rate > 0:
                 deadlines.append(next_spawn)
             wait = max(0.0, min(deadlines) - clock()) if deadlines else 0.0
-            transport.wait(wait)
+            transport.wait(min(wait, 1.0))
 
         if config.release:
             for plan in plans:

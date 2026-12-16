@@ -137,6 +137,7 @@ def main(argv: list[str] | None = None) -> int:
         print("error: perfdhcp not found in PATH", file=sys.stderr)
         return 2
     print("running perfdhcp")
+    sys.stdout.flush()
     os.execvp(command[0], command)
 
 

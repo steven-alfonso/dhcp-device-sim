@@ -1,4 +1,5 @@
 import io
+import os
 import shlex
 import socket
 import struct
@@ -130,6 +131,8 @@ class PacketTests(unittest.TestCase):
             fleet.FleetConfig(count=1, lease_time=0)
         with self.assertRaises(ValueError):
             fleet.FleetConfig(count=1, lease_time=0x100000000)
+        with self.assertRaises(ValueError):
+            fleet.FleetConfig(count=1, rate=5e-324)
 
     def test_lease_time_request_option_default_and_custom(self) -> None:
         mac = bytes.fromhex("020000000001")
@@ -279,6 +282,7 @@ class SimulationTests(unittest.TestCase):
         data = report.to_dict()
         self.assertEqual(set(data), {"summary", "clients"})
         self.assertEqual(data["summary"]["ok"], 1)
+        self.assertNotIn("release", data["summary"])
         self.assertEqual(data["clients"][0]["index"], 1)
         self.assertEqual(data["clients"][0]["status"], "ok")
         self.assertEqual(data["clients"][0]["ip"], "192.0.2.1")
@@ -346,6 +350,90 @@ class SimulationTests(unittest.TestCase):
         text = fleet.format_summary_report(report)
         self.assertIn("DHCP release", text)
         self.assertIn("attempted", text)
+        types = [packet["message_type"] for packet in server.sent]
+        first_release = types.index(fleet.MSG_RELEASE)
+        self.assertTrue(all(message_type != fleet.MSG_RELEASE for message_type in types[:first_release]))
+        self.assertEqual(types[first_release:], [fleet.MSG_RELEASE, fleet.MSG_RELEASE])
+
+    def test_release_skips_failed_clients(self) -> None:
+        class DropSecondClient(FakeDhcpServer):
+            def send(self, frame: bytes) -> None:
+                parsed = fleet.parse_dhcp_frame(frame)
+                if parsed is not None and parsed["chaddr"][5] == 2:
+                    self.sent.append(parsed)
+                    return
+                super().send(frame)
+
+        server = DropSecondClient()
+        config = fleet.FleetConfig(count=2, rate=0.0, timeout=0.1, retries=0, seed=8, release=True)
+        report = fleet.simulate(config, transport=server, clock=server.clock)
+        summary = report.summary()
+        self.assertEqual(summary["ok"], 1)
+        self.assertEqual(summary["failed"], 1)
+        self.assertEqual(summary["release"], {"attempted": 1, "sent": 1, "failed": 0})
+        releases = [packet for packet in server.sent if packet["message_type"] == fleet.MSG_RELEASE]
+        self.assertEqual([packet["ciaddr"] for packet in releases], ["192.0.2.1"])
+
+    def test_lease_time_propagates_through_simulation(self) -> None:
+        server = FakeDhcpServer()
+        config = fleet.FleetConfig(count=1, rate=0.0, timeout=0.5, retries=0, seed=9, lease_time=120)
+        report = fleet.simulate(config, transport=server, clock=server.clock)
+        self.assertEqual(report.summary()["ok"], 1)
+        self.assertEqual(
+            [packet["message_type"] for packet in server.sent],
+            [fleet.MSG_DISCOVER, fleet.MSG_REQUEST],
+        )
+        for packet in server.sent:
+            self.assertEqual(packet["options"][fleet.OPT_LEASE_TIME], struct.pack("!I", 120))
+
+    def test_tiny_rate_wait_is_bounded(self) -> None:
+        class JumpingTransport(FakeDhcpServer):
+            def __init__(self) -> None:
+                super().__init__(answer=False)
+                self.waits: list[float] = []
+
+            def wait(self, timeout: float) -> None:
+                self.waits.append(timeout)
+                if timeout > 1000:
+                    raise OverflowError("unbounded wait")
+                self.time += 1e20
+
+        transport = JumpingTransport()
+        config = fleet.FleetConfig(count=2, rate=1e-20, timeout=0.5, retries=0, seed=10)
+        report = fleet.simulate(config, transport=transport, clock=transport.clock)
+        self.assertEqual(report.summary()["failed"], 2)
+        self.assertTrue(transport.waits)
+        self.assertTrue(all(wait <= 1.0 for wait in transport.waits))
+
+    def test_main_returns_one_on_release_failure(self) -> None:
+        report = fleet.FleetReport(
+            clients=[
+                fleet.ClientResult(
+                    index=1,
+                    mac="02:00:00:00:00:01",
+                    status="ok",
+                    ip="192.0.2.1",
+                    server_id="192.0.2.100",
+                    attempts=2,
+                    latency_ms=1.0,
+                )
+            ],
+            duration_s=0.1,
+            release_requested=True,
+            release_attempted=1,
+            release_sent=0,
+            release_failed=1,
+        )
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(fleet, "simulate", return_value=report),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            self.assertEqual(fleet.main(["--iface", "lo", "--count", "1"]), 1)
+        self.assertIn("DHCP release", stdout.getvalue())
+        self.assertIn("DHCPRELEASE send(s) failed", stderr.getvalue())
 
     def test_release_failure_is_reported(self) -> None:
         class ReleaseFailingServer(FakeDhcpServer):
@@ -521,6 +609,7 @@ class MacvlanActionTests(unittest.TestCase):
         with (
             mock.patch.object(macvlan, "_netns_names", return_value={"lab1"}),
             mock.patch.object(macvlan, "_host_link_names", return_value={"mv2"}),
+            mock.patch.object(macvlan, "_host_link_is_tool_macvlan", return_value=True),
             mock.patch.object(macvlan, "_netns_pids", return_value=[1234]),
             mock.patch.object(macvlan, "_terminate_pids") as terminate,
             mock.patch.object(macvlan, "_run_capture", side_effect=fake_capture),
@@ -532,6 +621,107 @@ class MacvlanActionTests(unittest.TestCase):
         self.assertIn(["ip", "link", "del", "mv2"], calls)
         self.assertIn("macvlan down summary", stdout.getvalue())
         self.assertIn("macvlan down removed clients (sample)", stdout.getvalue())
+
+    def test_down_skips_host_link_it_does_not_own(self) -> None:
+        args = self.parse_macvlan("down", "--count", "1", "--prefix", "lab")
+        calls: list[list[str]] = []
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(macvlan, "_netns_names", return_value=set()),
+            mock.patch.object(macvlan, "_host_link_names", return_value={"mv1"}),
+            mock.patch.object(macvlan, "_host_link_is_tool_macvlan", return_value=False),
+            mock.patch.object(macvlan, "_remove_dhclient_files"),
+            mock.patch.object(macvlan, "_run_capture", side_effect=lambda command: calls.append(command)),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            self.assertEqual(macvlan.run_down(args), 0)
+        self.assertEqual(calls, [])
+        self.assertIn("skipping host interface mv1", stderr.getvalue())
+
+    def test_down_cleans_stale_files_for_missing_namespace(self) -> None:
+        args = self.parse_macvlan("down", "--count", "1", "--prefix", "lab")
+        with (
+            mock.patch.object(macvlan, "_netns_names", return_value=set()),
+            mock.patch.object(macvlan, "_host_link_names", return_value=set()),
+            mock.patch.object(macvlan, "_remove_dhclient_files") as remove,
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(macvlan.run_down(args), 0)
+        remove.assert_called_once_with("lab1")
+
+    def test_down_release_skipped_for_non_dhclient(self) -> None:
+        args = self.parse_macvlan("down", "--count", "1", "--prefix", "lab", "--release")
+        calls: list[list[str]] = []
+        stdout = io.StringIO()
+        with (
+            mock.patch.object(macvlan, "_netns_names", return_value={"lab1"}),
+            mock.patch.object(macvlan, "_host_link_names", return_value=set()),
+            mock.patch.object(macvlan, "_netns_pids", return_value=[1234]),
+            mock.patch.object(macvlan, "_process_comm", return_value="udhcpc"),
+            mock.patch.object(macvlan, "_terminate_pids"),
+            mock.patch.object(macvlan, "_remove_dhclient_files"),
+            mock.patch.object(
+                macvlan,
+                "_run_capture",
+                side_effect=lambda command: (calls.append(command), subprocess.CompletedProcess(command, 0, "", ""))[1],
+            ),
+            redirect_stdout(stdout),
+        ):
+            self.assertEqual(macvlan.run_down(args), 0)
+        self.assertEqual(calls, [["ip", "netns", "del", "lab1"]])
+        self.assertIn("macvlan down DHCP release", stdout.getvalue())
+
+    def test_down_release_failure_returns_one(self) -> None:
+        args = self.parse_macvlan("down", "--count", "1", "--prefix", "lab", "--release")
+        stderr = io.StringIO()
+        stdout = io.StringIO()
+
+        def fake_capture(command: list[str]) -> subprocess.CompletedProcess:
+            if "dhclient" in command:
+                return subprocess.CompletedProcess(command, 1, "", "release failed")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with (
+            mock.patch.object(macvlan, "_netns_names", return_value={"lab1"}),
+            mock.patch.object(macvlan, "_host_link_names", return_value=set()),
+            mock.patch.object(macvlan, "_netns_pids", return_value=[1234]),
+            mock.patch.object(macvlan, "_process_comm", return_value="dhclient"),
+            mock.patch.object(macvlan, "_terminate_pids"),
+            mock.patch.object(macvlan, "_remove_dhclient_files"),
+            mock.patch.object(macvlan, "_run_capture", side_effect=fake_capture),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            self.assertEqual(macvlan.run_down(args), 1)
+        self.assertIn("dhclient -r lab1/mv1", stderr.getvalue())
+        self.assertIn("macvlan down DHCP release", stdout.getvalue())
+
+    def test_rollback_terminates_namespace_processes_and_warns_on_delete_failure(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(command, **kwargs):
+            calls.append(command)
+            if command[:3] == ["ip", "netns", "del"]:
+                return subprocess.CompletedProcess(command, 1, "", "busy")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(macvlan, "_terminate_processes"),
+            mock.patch.object(macvlan, "_netns_pids", return_value=[42]),
+            mock.patch.object(macvlan, "_terminate_pids") as terminate_pids,
+            mock.patch.object(macvlan, "_remove_dhclient_files") as remove,
+            mock.patch.object(macvlan.subprocess, "run", side_effect=fake_run),
+            redirect_stderr(stderr),
+        ):
+            macvlan._rollback(["lab1"], ["mv1"], [])
+        terminate_pids.assert_called_once_with([42])
+        self.assertIn(["ip", "link", "del", "mv1"], calls)
+        self.assertIn(["ip", "netns", "del", "lab1"], calls)
+        remove.assert_not_called()
+        self.assertIn("rollback could not delete namespace lab1", stderr.getvalue())
 
     def test_up_rolls_back_on_partial_failure(self) -> None:
         args = self.parse_macvlan("up", "--count", "2", "--prefix", "lab", "--client", "none")
@@ -595,6 +785,31 @@ class MacvlanActionTests(unittest.TestCase):
         down = CliTests.run_cli(self, "macvlan", "down", "--dry-run", "--release", "--count", "1")
         self.assertEqual(down.returncode, 0, down.stderr)
         self.assertRegex(down.stdout, r"release\s+yes")
+        release_line = next(line for line in down.stdout.splitlines() if "dhclient -r" in line)
+        kill_line = next(line for line in down.stdout.splitlines() if "ip netns pids" in line)
+        del_line = next(line for line in down.stdout.splitlines() if "ip netns del" in line)
+        self.assertLess(down.stdout.index(release_line), down.stdout.index(kill_line))
+        self.assertLess(down.stdout.index(kill_line), down.stdout.index(del_line))
+        self.assertIn("# release only if a running dhclient exists", down.stdout)
+        self.assertIn("# delete only if it is a dhcp-sim macvlan", down.stdout)
+
+    def test_up_interrupt_during_wait_rolls_back(self) -> None:
+        args = self.parse_macvlan("up", "--count", "1", "--prefix", "lab", "--client", "dhclient")
+        fake_process = mock.Mock()
+        fake_process.wait.side_effect = KeyboardInterrupt
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(macvlan, "_run_checked"),
+            mock.patch.object(macvlan, "_remove_dhclient_files"),
+            mock.patch.object(macvlan.subprocess, "Popen", return_value=fake_process),
+            mock.patch.object(macvlan, "_rollback") as rollback,
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            self.assertEqual(macvlan.run_up(args, "dhclient"), 130)
+        rollback.assert_called_once()
+        self.assertIn("interrupted while waiting", stderr.getvalue())
 
     def test_up_counts_failed_dhcp_clients(self) -> None:
         args = self.parse_macvlan("up", "--count", "1", "--prefix", "lab", "--client", "dhclient")
@@ -776,6 +991,41 @@ class CliTests(unittest.TestCase):
         at_limit = self.run_cli("perfdhcp", "--dry-run", "--server", "192.0.2.10", "--clients", "1000")
         self.assertEqual(at_limit.returncode, 0, at_limit.stderr)
 
+    def test_perfdhcp_flushes_table_before_exec(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "perfdhcp"
+            fake.write_text("#!/bin/sh\nexit 0\n")
+            fake.chmod(0o755)
+            env = os.environ.copy()
+            env["PATH"] = tmp + os.pathsep + env.get("PATH", "")
+            result = subprocess.run(
+                [CLI, "perfdhcp", "--server", "192.0.2.10", "--clients", "2", "--rate", "1", "--interval", "2"],
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("perfdhcp configuration", result.stdout)
+        self.assertIn("running perfdhcp", result.stdout)
+
+    def test_lab_server_rejects_invalid_arguments(self) -> None:
+        server = str(ROOT / "tests" / "lab" / "fake_dhcp_server.py")
+        base = [
+            sys.executable,
+            server,
+            "--iface", "lo",
+            "--server-ip", "192.0.2.1",
+            "--pool-start", "192.0.2.100",
+            "--pool-end", "192.0.2.110",
+        ]
+        bad_lease = subprocess.run(base + ["--lease", "0"], text=True, capture_output=True, check=False)
+        self.assertEqual(bad_lease.returncode, 2)
+        self.assertIn("--lease must be between", bad_lease.stderr)
+        bad_mac = subprocess.run(base + ["--server-mac", "bad"], text=True, capture_output=True, check=False)
+        self.assertEqual(bad_mac.returncode, 2)
+        self.assertIn("--server-mac must be", bad_mac.stderr)
+
     def test_macvlan_up_down_status_dry_run(self) -> None:
         up = self.run_cli(
             "macvlan",
@@ -898,7 +1148,12 @@ class CliTests(unittest.TestCase):
             self.assertIn(f"ip link set mv{start + offset} address {expected}", result.stdout)
 
     def test_python_sources_compile(self) -> None:
-        for path in (ROOT / "dhcp-sim", *sorted((ROOT / "lib").glob("*.py"))):
+        paths = [
+            ROOT / "dhcp-sim",
+            *sorted((ROOT / "lib").glob("*.py")),
+            ROOT / "tests" / "lab" / "fake_dhcp_server.py",
+        ]
+        for path in paths:
             source = path.read_text()
             compile(source, str(path), "exec")
             self.assertTrue(source.strip(), path)

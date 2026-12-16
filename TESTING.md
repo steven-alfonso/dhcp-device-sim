@@ -109,7 +109,7 @@ podman exec dhcp-lab env PATH="$LAB_PATH" \
   '
 echo "raw_success_exit=$?"
 
-podman exec dhcp-lab python3 - <<'PY'
+podman exec -i dhcp-lab python3 - <<'PY'
 import json
 data = json.load(open("/tmp/raw.json"))
 print(data["summary"])
@@ -181,7 +181,7 @@ podman exec dhcp-lab sh -c '
 '
 ```
 
-Expected: `up` reports `leased 3`, `failed 0`; `status` lists `10.77.2.100` through `10.77.2.102` as `leased`; `down` reports `removed 3` and, when `dhclient` processes are still running in the namespaces, a `macvlan down DHCP release` table with `attempted 3`, `sent 3`, `failed 0`; no namespaces or links remain. `--release` is best-effort and only handles running `dhclient` processes; `udhcpc` and `none` clients are not released explicitly. The server log should show the resulting exchange and three `type=7->release` events for `10.77.2.100` through `10.77.2.102`. Each `dhclient` uses per-namespace PID and lease files under `/run/dhcp-sim-<namespace>.*` so releasing one namespace cannot kill another namespace's client.
+Expected: `up` reports `leased 3`, `failed 0`; `status` lists three leases from `10.77.2.100` through `10.77.2.102` as `leased` (namespace-to-IP order may vary with DISCOVER timing); `down` reports `removed 3` and, when `dhclient` processes are still running in the namespaces, a `macvlan down DHCP release` table with `attempted 3`, `sent 3`, `failed 0`; no namespaces or links remain. `--release` is best-effort and only handles running `dhclient` processes; `udhcpc` and `none` clients are not released explicitly. The server log should show the resulting exchange and three `type=7->release` events covering the same three addresses, in any order. Each `dhclient` uses per-namespace PID and lease files under `/run/dhcp-sim-<namespace>.*` so releasing one namespace cannot kill another namespace's client.
 
 Check the `--client none` path creates namespaces without DHCP and reports `no-lease`:
 

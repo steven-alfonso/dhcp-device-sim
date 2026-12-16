@@ -48,7 +48,11 @@ def main() -> int:
     parser.add_argument("--iface", required=True, help="interface to listen on and reply from")
     parser.add_argument("--server-ip", required=True)
     parser.add_argument("--pool-start", required=True)
-    parser.add_argument("--pool-end", required=True)
+    parser.add_argument(
+        "--pool-end",
+        required=True,
+        help="last IPv4 address handed out by this server",
+    )
     parser.add_argument("--lease", type=int, default=600, help="lease time in seconds (default: 600, 10 minutes)")
     parser.add_argument("--server-mac", default="02:00:00:00:77:01")
     parser.add_argument(
@@ -59,13 +63,37 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    server_ip_bytes = socket.inet_aton(args.server_ip)
+    if not 1 <= args.lease <= 0xFFFFFFFF:
+        parser.error("--lease must be between 1 and 4294967295 seconds")
+    mac_parts = args.server_mac.split(":")
+    if len(mac_parts) != 6 or any(
+        len(part) != 2 or any(char not in "0123456789abcdefABCDEF" for char in part)
+        for part in mac_parts
+    ):
+        parser.error("--server-mac must be six colon-separated two-digit hex octets")
     server_mac = bytes.fromhex(args.server_mac.replace(":", ""))
+    server_ip_bytes = socket.inet_aton(args.server_ip)
     pool_start = ip_to_int(args.pool_start)
     pool_end = ip_to_int(args.pool_end)
+    if pool_start > pool_end:
+        parser.error("--pool-start must not be greater than --pool-end")
     next_ip = pool_start
     free_ips: list[int] = []
     ip_by_mac: dict[bytes, int] = {}
+
+    def allocate_ip() -> int | None:
+        nonlocal next_ip
+        used = set(ip_by_mac.values())
+        while free_ips:
+            candidate = free_ips.pop()
+            if pool_start <= candidate <= pool_end and candidate not in used:
+                return candidate
+        while next_ip <= pool_end:
+            candidate = next_ip
+            next_ip += 1
+            if candidate not in used:
+                return candidate
+        return None
 
     sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0003))
     sock.bind((args.iface, 0))
@@ -88,12 +116,23 @@ def main() -> int:
             server_id = parsed["options"].get(OPT_SERVER_ID)
             if len(server_id or b"") == 4 and server_id != server_ip_bytes:
                 continue
-            ip_int = ip_by_mac.pop(client_mac, None)
-            if ip_int is not None:
-                free_ips.append(ip_int)
+            held_ip = ip_by_mac.get(client_mac)
+            ciaddr = parsed["ciaddr"]
+            released_ip = None
+            if ciaddr != "0.0.0.0":
+                try:
+                    released_ip = ip_to_int(ciaddr)
+                except OSError:
+                    released_ip = None
+            if held_ip is not None and released_ip == held_ip:
+                ip_by_mac.pop(client_mac, None)
+                free_ips.append(held_ip)
+                action = "released"
+            else:
+                action = "ignored"
             print(
                 f"{time.time():.3f} {args.iface} style={parsed['sport']} "
-                f"mac={client_mac.hex(':')} type=7->release ciaddr={parsed['ciaddr']}",
+                f"mac={client_mac.hex(':')} type=7->{action} ciaddr={ciaddr}",
                 flush=True,
             )
             continue
@@ -103,12 +142,8 @@ def main() -> int:
         if message_type == MSG_DISCOVER:
             ip_int = ip_by_mac.get(client_mac)
             if ip_int is None:
-                if free_ips:
-                    ip_int = free_ips.pop()
-                elif next_ip <= pool_end:
-                    ip_int = next_ip
-                    next_ip += 1
-                else:
+                ip_int = allocate_ip()
+                if ip_int is None:
                     print("pool exhausted", flush=True)
                     continue
                 ip_by_mac[client_mac] = ip_int
@@ -118,11 +153,17 @@ def main() -> int:
             if len(server_id or b"") == 4 and server_id != server_ip_bytes:
                 continue
             requested = parsed["options"].get(OPT_REQUESTED_IP)
+            requested_int = struct.unpack("!I", requested)[0] if requested and len(requested) == 4 else None
             ip_int = ip_by_mac.get(client_mac)
-            if ip_int is None and requested and len(requested) == 4:
-                ip_int = struct.unpack("!I", requested)[0]
-                ip_by_mac[client_mac] = ip_int
-            reply_type = MSG_ACK if ip_int is not None else MSG_NAK
+            if ip_int is None and requested_int is not None:
+                used_ips = set(ip_by_mac.values())
+                if pool_start <= requested_int <= pool_end and requested_int not in used_ips:
+                    ip_int = requested_int
+                    ip_by_mac[client_mac] = ip_int
+            if ip_int is None or (requested_int is not None and requested_int != ip_int):
+                reply_type = MSG_NAK
+            else:
+                reply_type = MSG_ACK
 
         yiaddr = int_to_ip(ip_int) if reply_type != MSG_NAK and ip_int is not None else "0.0.0.0"
         options = [

@@ -182,6 +182,14 @@ def _host_link_names() -> set[str]:
     return names
 
 
+def _host_link_is_tool_macvlan(ifname: str, expected_mac: str) -> bool:
+    result = _run_capture(["ip", "-d", "-o", "link", "show", "dev", ifname])
+    if result.returncode != 0:
+        return False
+    text = result.stdout.lower()
+    return "macvlan" in text and f"link/ether {expected_mac.lower()}" in text
+
+
 def _netns_pids(namespace: str) -> list[int]:
     result = _run_capture(["ip", "netns", "pids", namespace])
     if result.returncode != 0:
@@ -394,8 +402,8 @@ def run_dry_run(args: argparse.Namespace, client: str) -> int:
                     background=True,
                 )
         elif args.action == "down":
-            print(f"+ ip netns pids {shlex.quote(ns)} | xargs -r kill")
             if args.release:
+                print(f"# release only if a running dhclient exists in {ns}")
                 pid_file, lease_file = _dhclient_files(ns)
                 _print_command(
                     [
@@ -403,7 +411,9 @@ def run_dry_run(args: argparse.Namespace, client: str) -> int:
                         "-pf", pid_file, "-lf", lease_file, ifname,
                     ]
                 )
+            print(f"+ ip netns pids {shlex.quote(ns)} | xargs -r kill")
             _print_command(["ip", "netns", "del", ns])
+            print(f"# delete only if it is a dhcp-sim macvlan with MAC {mac}")
             _print_command(["ip", "link", "del", ifname])
         else:
             _print_command(["ip", "netns", "exec", ns, "ip", "-4", "-o", "addr", "show", "dev", ifname])
@@ -472,11 +482,21 @@ def _progress(args: argparse.Namespace, created: int, started_at: float) -> None
 
 def _rollback(created_namespaces: list[str], created_links: list[str], processes: list[subprocess.Popen]) -> None:
     _terminate_processes(processes)
+    for namespace in reversed(created_namespaces):
+        _terminate_pids(_netns_pids(namespace))
     for ifname in reversed(created_links):
         subprocess.run(["ip", "link", "del", ifname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for namespace in reversed(created_namespaces):
-        subprocess.run(["ip", "netns", "del", namespace], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        _remove_dhclient_files(namespace)
+        result = subprocess.run(
+            ["ip", "netns", "del", namespace],
+            text=True,
+            capture_output=True,
+        )
+        if result.returncode == 0:
+            _remove_dhclient_files(namespace)
+        else:
+            detail = result.stderr.strip() or f"exit status {result.returncode}"
+            print(f"warning: rollback could not delete namespace {namespace}: {detail}", file=sys.stderr)
 
 
 def run_up(args: argparse.Namespace, client: str) -> int:
@@ -535,9 +555,14 @@ def run_up(args: argparse.Namespace, client: str) -> int:
     failures = 0
     if client != "none":
         print(f"waiting for {len(processes)} background DHCP client process(es) ({client}); max 60s...")
-        for process in processes:
-            if process.wait() != 0:
-                failures += 1
+        try:
+            for process in processes:
+                if process.wait() != 0:
+                    failures += 1
+        except KeyboardInterrupt:
+            _rollback(created_namespaces, created_links, processes)
+            print("error: interrupted while waiting; rolled back created namespaces", file=sys.stderr)
+            return 130
         print()
 
     elapsed = time.monotonic() - started_at
@@ -572,7 +597,7 @@ def run_down(args: argparse.Namespace) -> int:
 
     for offset in range(args.count):
         index = args.start_index + offset
-        ns, ifname, _mac = _identity(args, index)
+        ns, ifname, mac = _identity(args, index)
         if ns in existing_namespaces:
             pids = _netns_pids(ns)
             if args.release and any(_process_comm(pid) == "dhclient" for pid in pids):
@@ -602,13 +627,21 @@ def run_down(args: argparse.Namespace) -> int:
                 print(f"error: ip netns del {ns}: {detail}", file=sys.stderr)
         else:
             missing += 1
+            _remove_dhclient_files(ns)
 
         if ifname in host_links:
-            result = _run_capture(["ip", "link", "del", ifname])
-            if result.returncode != 0:
-                errors += 1
-                detail = result.stderr.strip() or f"exit status {result.returncode}"
-                print(f"error: ip link del {ifname}: {detail}", file=sys.stderr)
+            if not _host_link_is_tool_macvlan(ifname, mac):
+                print(
+                    f"warning: skipping host interface {ifname}: "
+                    f"not a dhcp-sim macvlan with MAC {mac}",
+                    file=sys.stderr,
+                )
+            else:
+                result = _run_capture(["ip", "link", "del", ifname])
+                if result.returncode != 0:
+                    errors += 1
+                    detail = result.stderr.strip() or f"exit status {result.returncode}"
+                    print(f"error: ip link del {ifname}: {detail}", file=sys.stderr)
 
     _print_table(
         "macvlan down summary",
