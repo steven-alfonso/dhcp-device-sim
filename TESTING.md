@@ -56,10 +56,10 @@ podman exec dhcp-lab sh -c '
   set -e
   ip link add br0 type bridge
   ip link set br0 up
-  ip addr add 10.77.2.1/24 dev br0
 
   ip link add srv0 type veth peer name srvbr
   ip link set srvbr master br0
+  ip addr add 10.77.2.1/24 dev srv0
   ip link set srv0 up
   ip link set srvbr up
 
@@ -94,7 +94,7 @@ sleep 0.5
 podman exec dhcp-lab sh -c 'cat /tmp/server-raw.log /tmp/server-macvlan.log'
 ```
 
-Both logs should contain `listening on ...` before continuing.
+Both logs should contain `listening on ...` before continuing. Both servers default to a 600 second (10 minute) lease; add `--lease <seconds>` to the server commands if a shorter test lease is desired.
 
 ## 4. Raw simulator checks
 
@@ -135,15 +135,25 @@ podman exec dhcp-lab env PATH="$LAB_PATH" \
 echo "raw_timeout_exit=$?"   # expect 1
 ```
 
-Check the server saw the requests:
+Check the server saw the requests, then verify opt-in DHCPRELEASE cleanup. A release run should report `attempted 2`, `sent 2`, `failed 0` and the server log should log `type=7->release`:
 
 ```bash
 podman exec dhcp-lab sh -c 'tail -20 /tmp/server-raw.log'
+
+podman exec dhcp-lab env PATH="$LAB_PATH" \
+  nsenter --net=/var/run/netns/rawclient sh -c '
+    cd /repo &&
+    ./dhcp-sim raw --iface rawcli --count 2 --rate 10 \
+      --timeout 1.5 --release --quiet
+  '
+echo "raw_release_exit=$?"   # expect 0
+
+podman exec dhcp-lab sh -c 'grep "type=7->release" /tmp/server-raw.log | tail -5'
 ```
 
 ## 5. macvlan checks
 
-Create three real namespaces with `dhclient` leases. Expect exit `0`, three `leased` rows in `status`, and no leftover namespaces or host interfaces after `down`:
+Create three real namespaces with `dhclient` leases. Expect exit `0`, three `leased` rows in `status`, and no leftover namespaces or host interfaces after `down --release`:
 
 ```bash
 podman exec dhcp-lab env PATH="$LAB_PATH" sh -c '
@@ -157,7 +167,7 @@ podman exec dhcp-lab env PATH="$LAB_PATH" sh -c '
 echo "macvlan_status_exit=$?"
 
 podman exec dhcp-lab env PATH="$LAB_PATH" sh -c '
-  cd /repo && ./dhcp-sim macvlan down --parent br0 --prefix lab --count 3
+  cd /repo && ./dhcp-sim macvlan down --parent br0 --prefix lab --count 3 --release
 '
 echo "macvlan_down_exit=$?"
 
@@ -171,7 +181,7 @@ podman exec dhcp-lab sh -c '
 '
 ```
 
-Expected: `up` reports `leased 3`, `failed 0`; `status` lists `10.77.2.100` through `10.77.2.102` as `leased`; `down` reports `removed 3`; no namespaces or links remain.
+Expected: `up` reports `leased 3`, `failed 0`; `status` lists `10.77.2.100` through `10.77.2.102` as `leased`; `down` reports `removed 3` and, when `dhclient` processes are still running in the namespaces, a `macvlan down DHCP release` table with `attempted 3`, `sent 3`, `failed 0`; no namespaces or links remain. `--release` is best-effort and only handles running `dhclient` processes; `udhcpc` and `none` clients are not released explicitly. The server log should show the resulting exchange and three `type=7->release` events for `10.77.2.100` through `10.77.2.102`. Each `dhclient` uses per-namespace PID and lease files under `/run/dhcp-sim-<namespace>.*` so releasing one namespace cannot kill another namespace's client.
 
 Check the `--client none` path creates namespaces without DHCP and reports `no-lease`:
 
@@ -215,4 +225,6 @@ Remove any temporary files you created outside the container if desired. The lab
 - The `ip netns exec` wrapper in step 2 is only for rootless containers that cannot remount `/sys`. On a real root lab host, use normal `ip netns exec` and skip it.
 - `macvlan status` derives the MAC column from `--base-mac` and `--start-index`; always use the same values for `up`, `status`, and `down`.
 - `dhclient -1` can leave short-lived defunct processes in a container whose PID 1 does not reap children (`sleep infinity`). On a normal host init reaps them; this is not a `dhcp-sim` failure.
-- The synthetic Python DHCP server is intentionally minimal: no relay, no renewal state machine, no conflict detection, and no DHCPv6. It exists to prove the non-dry-run client paths and lease exchange, not to validate a DHCP server implementation.
+- `macvlan down --release` is best-effort: it only runs `dhclient -r` where a running `dhclient` process is found in the namespace, with a 2 second timeout; `udhcpc`, `none`, or namespaces whose client already exited are not released explicitly. Per-namespace `-pf`/`-lf` paths isolate `dhclient` PID and lease files. DHCPRELEASE itself can be lost or ignored by the server, so keep test lease times short and reset test scopes between runs.
+- In the fake network, the DHCP server IP is assigned to `srv0`, not `br0`, so unicast DHCPRELEASE packets reach the raw-socket server and are logged instead of being consumed by the bridge host stack.
+- The synthetic Python DHCP server is intentionally minimal: no relay, no renewal state machine, no conflict detection, and no DHCPv6. It logs DHCPRELEASE and returns the released IP to its local free list on a later discover, but it exists to prove the non-dry-run client paths and lease exchange, not to validate a DHCP server implementation.

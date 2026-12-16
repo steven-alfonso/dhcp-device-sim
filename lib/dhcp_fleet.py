@@ -30,6 +30,7 @@ MSG_OFFER = 2
 MSG_REQUEST = 3
 MSG_ACK = 5
 MSG_NAK = 6
+MSG_RELEASE = 7
 
 OPT_SUBNET_MASK = 1
 OPT_ROUTER = 3
@@ -124,6 +125,7 @@ def build_frame(
     chaddr: bytes,
     options: list[tuple[int, bytes]],
     yiaddr: str = ZERO_IP,
+    ciaddr: str = ZERO_IP,
 ) -> bytes:
     if len(src_mac) != 6 or len(dst_mac) != 6:
         raise ValueError("MAC addresses must be 6 bytes")
@@ -139,7 +141,7 @@ def build_frame(
             xid & 0xFFFFFFFF,
             0,
             flags & 0xFFFF,
-            socket.inet_aton(ZERO_IP),
+            socket.inet_aton(ciaddr),
             socket.inet_aton(yiaddr),
             socket.inet_aton(ZERO_IP),
             socket.inet_aton(ZERO_IP),
@@ -157,10 +159,23 @@ def build_frame(
     return dst_mac + src_mac + struct.pack("!H", ETH_P_IP) + ip
 
 
-def build_discover(mac: bytes, xid: int, client_id: bool = True, broadcast: bool = True) -> bytes:
+def _lease_time_option(lease_time: int) -> tuple[int, bytes]:
+    if not 1 <= lease_time <= 0xFFFFFFFF:
+        raise ValueError("lease time must be between 1 and 4294967295 seconds")
+    return (OPT_LEASE_TIME, struct.pack("!I", lease_time))
+
+
+def build_discover(
+    mac: bytes,
+    xid: int,
+    client_id: bool = True,
+    broadcast: bool = True,
+    lease_time: int = 600,
+) -> bytes:
     options: list[tuple[int, bytes]] = [(OPT_MESSAGE_TYPE, bytes([MSG_DISCOVER]))]
     if client_id:
         options.append((OPT_CLIENT_ID, b"\x01" + mac))
+    options.append(_lease_time_option(lease_time))
     options.append((OPT_PARAMETER_LIST, PARAMETER_LIST))
     return build_frame(
         src_mac=mac,
@@ -184,12 +199,14 @@ def build_request(
     server_id: str,
     client_id: bool = True,
     broadcast: bool = True,
+    lease_time: int = 600,
 ) -> bytes:
     options: list[tuple[int, bytes]] = [(OPT_MESSAGE_TYPE, bytes([MSG_REQUEST]))]
     if client_id:
         options.append((OPT_CLIENT_ID, b"\x01" + mac))
     options.append((OPT_REQUESTED_IP, socket.inet_aton(requested_ip)))
     options.append((OPT_SERVER_ID, socket.inet_aton(server_id)))
+    options.append(_lease_time_option(lease_time))
     options.append((OPT_PARAMETER_LIST, PARAMETER_LIST))
     return build_frame(
         src_mac=mac,
@@ -203,6 +220,34 @@ def build_request(
         flags=0x8000 if broadcast else 0,
         chaddr=mac,
         options=options,
+    )
+
+
+def build_release(
+    mac: bytes,
+    xid: int,
+    leased_ip: str,
+    server_id: str,
+    server_mac: bytes,
+    client_id: bool = True,
+) -> bytes:
+    options: list[tuple[int, bytes]] = [(OPT_MESSAGE_TYPE, bytes([MSG_RELEASE]))]
+    if client_id:
+        options.append((OPT_CLIENT_ID, b"\x01" + mac))
+    options.append((OPT_SERVER_ID, socket.inet_aton(server_id)))
+    return build_frame(
+        src_mac=mac,
+        dst_mac=server_mac if len(server_mac) == 6 else BROADCAST_MAC,
+        src_ip=leased_ip,
+        dst_ip=server_id,
+        sport=68,
+        dport=67,
+        op=1,
+        xid=xid,
+        flags=0,
+        chaddr=mac,
+        options=options,
+        ciaddr=leased_ip,
     )
 
 
@@ -231,7 +276,7 @@ def parse_dhcp_frame(frame: bytes) -> dict | None:
     payload = udp[8:udp_len]
     if len(payload) < 240 or payload[236:240] != DHCP_MAGIC:
         return None
-    op, _htype, hlen, _hops, xid, _secs, flags, _ciaddr, yiaddr, _siaddr, _giaddr = struct.unpack(
+    op, _htype, hlen, _hops, xid, _secs, flags, ciaddr, yiaddr, _siaddr, _giaddr = struct.unpack(
         "!BBBBIHH4s4s4s4s", payload[:28]
     )
     chaddr = payload[28:44]
@@ -249,6 +294,7 @@ def parse_dhcp_frame(frame: bytes) -> dict | None:
         "hlen": hlen,
         "xid": xid,
         "flags": flags,
+        "ciaddr": socket.inet_ntoa(ciaddr),
         "yiaddr": socket.inet_ntoa(yiaddr),
         "chaddr": chaddr,
         "message_type": message_type,
@@ -298,6 +344,8 @@ class FleetConfig:
     timeout: float = 2.0
     retries: int = 2
     seed: int | None = None
+    release: bool = False
+    lease_time: int = 600
 
     def __post_init__(self) -> None:
         if not self.iface:
@@ -318,6 +366,8 @@ class FleetConfig:
             raise ValueError("retries must be zero or positive")
         if self.seed is not None and self.seed < 0:
             raise ValueError("seed must be zero or positive")
+        if not 1 <= self.lease_time <= 0xFFFFFFFF:
+            raise ValueError("lease time must be between 1 and 4294967295 seconds")
         client_mac(self.base_mac, self.start_index)
         client_mac(self.base_mac, self.start_index + self.count - 1)
 
@@ -339,6 +389,10 @@ class ClientResult:
 class FleetReport:
     clients: list[ClientResult]
     duration_s: float
+    release_requested: bool = False
+    release_attempted: int = 0
+    release_sent: int = 0
+    release_failed: int = 0
 
     def summary(self) -> dict:
         failures: dict[str, int] = {}
@@ -348,13 +402,20 @@ class FleetReport:
                 ok += 1
             else:
                 failures[client.status] = failures.get(client.status, 0) + 1
-        return {
+        summary = {
             "total": len(self.clients),
             "ok": ok,
             "failed": len(self.clients) - ok,
             "duration_s": round(self.duration_s, 3),
             "failures_by_status": failures,
         }
+        if self.release_requested:
+            summary["release"] = {
+                "attempted": self.release_attempted,
+                "sent": self.release_sent,
+                "failed": self.release_failed,
+            }
+        return summary
 
     def to_dict(self) -> dict:
         return {
@@ -461,6 +522,16 @@ def format_summary_report(report: FleetReport) -> str:
                     ["error", first.error or "-"],
                 ],
                 "<>",
+            )
+        )
+    if report.release_requested:
+        lines.append("")
+        lines.append("DHCP release")
+        lines.extend(
+            format_table(
+                ["attempted", "sent", "failed"],
+                [[report.release_attempted, report.release_sent, report.release_failed]],
+                ">>>",
             )
         )
     return "\n".join(lines)
@@ -639,6 +710,10 @@ def simulate(
     next_spawn = start_time
     interval = (1.0 / config.rate) if config.rate > 0 else 0.0
     last_progress = start_time - progress_interval if progress_interval > 0 else start_time
+    lease_server_macs: dict[int, bytes] = {}
+    release_attempted = 0
+    release_sent = 0
+    release_failed = 0
 
     def finish(pending_item: _Pending, result: ClientResult) -> None:
         results[pending_item.plan.index] = result
@@ -679,6 +754,7 @@ def simulate(
                 server_id,
                 client_id=config.client_id,
                 broadcast=config.broadcast,
+                lease_time=config.lease_time,
             )
             item.state = "request"
             item.offered_ip = offered_ip
@@ -707,6 +783,7 @@ def simulate(
                 return
             lease_raw = options.get(OPT_LEASE_TIME)
             lease_time = struct.unpack("!I", lease_raw)[0] if lease_raw is not None and len(lease_raw) == 4 else None
+            lease_server_macs[item.plan.index] = parsed["eth_src"]
             finish(
                 item,
                 ClientResult(
@@ -743,6 +820,7 @@ def simulate(
                     plan.xid,
                     client_id=config.client_id,
                     broadcast=config.broadcast,
+                    lease_time=config.lease_time,
                 )
                 item = _Pending(
                     plan=plan,
@@ -837,12 +915,39 @@ def simulate(
                 deadlines.append(next_spawn)
             wait = max(0.0, min(deadlines) - clock()) if deadlines else 0.0
             transport.wait(wait)
+
+        if config.release:
+            for plan in plans:
+                result = results.get(plan.index)
+                if result is None or result.status != "ok" or not result.ip or not result.server_id:
+                    continue
+                release_attempted += 1
+                frame = build_release(
+                    plan.mac_bytes,
+                    plan.xid,
+                    result.ip,
+                    result.server_id,
+                    lease_server_macs.get(plan.index, BROADCAST_MAC),
+                    client_id=config.client_id,
+                )
+                try:
+                    transport.send(frame)
+                    release_sent += 1
+                except OSError:
+                    release_failed += 1
     finally:
         if own_transport:
             transport.close()
 
     ordered = [results[plan.index] for plan in plans if plan.index in results]
-    return FleetReport(clients=ordered, duration_s=max(0.0, clock() - start_time))
+    return FleetReport(
+        clients=ordered,
+        duration_s=max(0.0, clock() - start_time),
+        release_requested=config.release,
+        release_attempted=release_attempted,
+        release_sent=release_sent,
+        release_failed=release_failed,
+    )
 
 
 def prepare_json_output(path: Path) -> None:
@@ -873,6 +978,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--timeout", type=float, default=2.0, help="seconds to wait for each reply")
     parser.add_argument("--retries", type=int, default=2, help="retries per phase after the first attempt")
     parser.add_argument("--seed", type=int, default=None, help="seed transaction IDs for repeatable runs")
+    parser.add_argument(
+        "--lease-time",
+        type=int,
+        default=600,
+        metavar="SECONDS",
+        help="requested lease time in option 51, 1-4294967295 (default: 600, 10 minutes)",
+    )
+    parser.add_argument(
+        "--release",
+        action="store_true",
+        help="send DHCPRELEASE for successful leases after the run completes",
+    )
     parser.add_argument("--json-out", type=Path, default=None, help="write per-client results as JSON")
     parser.add_argument(
         "--progress-interval",
@@ -905,6 +1022,8 @@ def main(argv: list[str] | None = None) -> int:
             timeout=args.timeout,
             retries=args.retries,
             seed=args.seed,
+            release=args.release,
+            lease_time=args.lease_time,
         )
         plans = make_plans(config)
         if not math.isfinite(args.progress_interval) or args.progress_interval < 0:
@@ -915,7 +1034,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         first = plans[0]
         last = plans[-1]
-        frame = build_discover(first.mac_bytes, first.xid, client_id=config.client_id, broadcast=config.broadcast)
+        frame = build_discover(
+            first.mac_bytes,
+            first.xid,
+            client_id=config.client_id,
+            broadcast=config.broadcast,
+            lease_time=config.lease_time,
+        )
         print("dhcp-sim raw dry-run")
         print(
             "\n".join(
@@ -931,6 +1056,8 @@ def main(argv: list[str] | None = None) -> int:
                         ["rate", config.rate],
                         ["timeout_s", config.timeout],
                         ["retries", config.retries],
+                        ["lease_time_s", config.lease_time],
+                        ["release", "yes" if config.release else "no"],
                         ["client_id", "yes" if config.client_id else "no"],
                         ["broadcast", "yes" if config.broadcast else "no"],
                     ],
@@ -986,7 +1113,9 @@ def main(argv: list[str] | None = None) -> int:
         except OSError as exc:
             print(f"error: cannot write JSON report {args.json_out}: {exc}", file=sys.stderr)
             return 2
-    return 0 if summary["failed"] == 0 else 1
+    if report.release_failed:
+        print(f"error: {report.release_failed} DHCPRELEASE send(s) failed", file=sys.stderr)
+    return 0 if summary["failed"] == 0 and report.release_failed == 0 else 1
 
 
 if __name__ == "__main__":

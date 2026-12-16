@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 from .common import (
     MAX_CLIENTS,
@@ -78,6 +79,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         metavar="NAME",
         help="dhclient, udhcpc, none, or auto (default: auto)",
+    )
+    parser.add_argument(
+        "--release",
+        action="store_true",
+        help="for down: best-effort DHCPRELEASE from running dhclient clients before teardown",
     )
     parser.add_argument("--dry-run", action="store_true", help="print plan tables and commands without running them")
     return parser
@@ -189,6 +195,13 @@ def _netns_pids(namespace: str) -> list[int]:
     return pids
 
 
+def _process_comm(pid: int) -> str:
+    try:
+        return Path(f"/proc/{pid}/comm").read_text().strip()
+    except OSError:
+        return ""
+
+
 def _terminate_pids(pids: list[int]) -> None:
     for pid in pids:
         try:
@@ -248,6 +261,19 @@ def _terminate_processes(processes: list[subprocess.Popen]) -> None:
                 pass
 
 
+def _dhclient_files(namespace: str) -> tuple[str, str]:
+    base = f"/run/dhcp-sim-{namespace}"
+    return f"{base}.pid", f"{base}.leases"
+
+
+def _remove_dhclient_files(namespace: str) -> None:
+    for path in (Path(p) for p in _dhclient_files(namespace)):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
 def _sample_indices(start_index: int, count: int, limit: int = 5) -> list[int]:
     if count <= 0:
         return []
@@ -285,6 +311,8 @@ def format_config(args: argparse.Namespace, client: str, first_mac: str, last_ma
     ]
     if args.action == "up":
         rows.append(["client", client])
+    if args.release:
+        rows.append(["release", "yes"])
     if args.dry_run:
         rows.append(["dry_run", "yes"])
     return f"macvlan {args.action} configuration\n" + "\n".join(format_table(["setting", "value"], rows, "<>"))
@@ -352,8 +380,12 @@ def run_dry_run(args: argparse.Namespace, client: str) -> int:
             _print_command(["ip", "netns", "exec", ns, "ip", "link", "set", "lo", "up"])
             _print_command(["ip", "netns", "exec", ns, "ip", "link", "set", ifname, "up"])
             if client == "dhclient":
+                pid_file, lease_file = _dhclient_files(ns)
                 _print_command(
-                    ["ip", "netns", "exec", ns, "timeout", "60", "dhclient", "-1", ifname],
+                    [
+                        "ip", "netns", "exec", ns, "timeout", "60", "dhclient", "-1",
+                        "-pf", pid_file, "-lf", lease_file, ifname,
+                    ],
                     background=True,
                 )
             elif client == "udhcpc":
@@ -363,6 +395,14 @@ def run_dry_run(args: argparse.Namespace, client: str) -> int:
                 )
         elif args.action == "down":
             print(f"+ ip netns pids {shlex.quote(ns)} | xargs -r kill")
+            if args.release:
+                pid_file, lease_file = _dhclient_files(ns)
+                _print_command(
+                    [
+                        "ip", "netns", "exec", ns, "timeout", "2", "dhclient", "-r",
+                        "-pf", pid_file, "-lf", lease_file, ifname,
+                    ]
+                )
             _print_command(["ip", "netns", "del", ns])
             _print_command(["ip", "link", "del", ifname])
         else:
@@ -436,6 +476,7 @@ def _rollback(created_namespaces: list[str], created_links: list[str], processes
         subprocess.run(["ip", "link", "del", ifname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for namespace in reversed(created_namespaces):
         subprocess.run(["ip", "netns", "del", namespace], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _remove_dhclient_files(namespace)
 
 
 def run_up(args: argparse.Namespace, client: str) -> int:
@@ -461,7 +502,12 @@ def run_up(args: argparse.Namespace, client: str) -> int:
 
             command: list[str] | None = None
             if client == "dhclient":
-                command = ["ip", "netns", "exec", ns, "timeout", "60", "dhclient", "-1", ifname]
+                _remove_dhclient_files(ns)
+                pid_file, lease_file = _dhclient_files(ns)
+                command = [
+                    "ip", "netns", "exec", ns, "timeout", "60", "dhclient", "-1",
+                    "-pf", pid_file, "-lf", lease_file, ifname,
+                ]
             elif client == "udhcpc":
                 command = ["ip", "netns", "exec", ns, "timeout", "60", "udhcpc", "-n", "-q", "-i", ifname]
             if command is not None:
@@ -520,16 +566,36 @@ def run_down(args: argparse.Namespace) -> int:
     removed = 0
     missing = 0
     errors = 0
+    release_attempted = 0
+    release_sent = 0
+    release_failed = 0
 
     for offset in range(args.count):
         index = args.start_index + offset
         ns, ifname, _mac = _identity(args, index)
         if ns in existing_namespaces:
-            _terminate_pids(_netns_pids(ns))
+            pids = _netns_pids(ns)
+            if args.release and any(_process_comm(pid) == "dhclient" for pid in pids):
+                pid_file, lease_file = _dhclient_files(ns)
+                release_result = _run_capture(
+                    [
+                        "ip", "netns", "exec", ns, "timeout", "2", "dhclient", "-r",
+                        "-pf", pid_file, "-lf", lease_file, ifname,
+                    ]
+                )
+                release_attempted += 1
+                if release_result.returncode == 0:
+                    release_sent += 1
+                else:
+                    release_failed += 1
+                    detail = release_result.stderr.strip() or f"exit status {release_result.returncode}"
+                    print(f"error: dhclient -r {ns}/{ifname}: {detail}", file=sys.stderr)
+            _terminate_pids(pids)
             result = _run_capture(["ip", "netns", "del", ns])
             if result.returncode == 0:
                 removed += 1
                 removed_indices.append(index)
+                _remove_dhclient_files(ns)
             else:
                 errors += 1
                 detail = result.stderr.strip() or f"exit status {result.returncode}"
@@ -550,6 +616,13 @@ def run_down(args: argparse.Namespace) -> int:
         [[removed, missing, args.count]],
         ">>>",
     )
+    if args.release:
+        _print_table(
+            "macvlan down DHCP release",
+            ["attempted", "sent", "failed"],
+            [[release_attempted, release_sent, release_failed]],
+            ">>>",
+        )
     if removed_indices:
         print()
         sample = _sample_values(removed_indices)
@@ -568,7 +641,7 @@ def run_down(args: argparse.Namespace) -> int:
     else:
         print("no matching client namespaces were found to remove")
 
-    if errors:
+    if errors or release_failed:
         return 1
     return 0
 
@@ -638,6 +711,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     validate_config(parser, args)
+    if args.release and args.action != "down":
+        parser.error("--release is only valid with macvlan down")
     client = resolve_client(parser, args)
 
     if args.dry_run:

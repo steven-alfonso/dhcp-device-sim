@@ -22,6 +22,7 @@ from lib.dhcp_fleet import (  # noqa: E402
     MSG_DISCOVER,
     MSG_NAK,
     MSG_OFFER,
+    MSG_RELEASE,
     MSG_REQUEST,
     OPT_LEASE_TIME,
     OPT_MESSAGE_TYPE,
@@ -48,7 +49,7 @@ def main() -> int:
     parser.add_argument("--server-ip", required=True)
     parser.add_argument("--pool-start", required=True)
     parser.add_argument("--pool-end", required=True)
-    parser.add_argument("--lease", type=int, default=600)
+    parser.add_argument("--lease", type=int, default=600, help="lease time in seconds (default: 600, 10 minutes)")
     parser.add_argument("--server-mac", default="02:00:00:00:77:01")
     parser.add_argument(
         "--perfdhcp-delay",
@@ -63,6 +64,7 @@ def main() -> int:
     pool_start = ip_to_int(args.pool_start)
     pool_end = ip_to_int(args.pool_end)
     next_ip = pool_start
+    free_ips: list[int] = []
     ip_by_mac: dict[bytes, int] = {}
 
     sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0003))
@@ -82,17 +84,33 @@ def main() -> int:
         perfdhcp_style = parsed["sport"] == 67
         message_type = parsed["message_type"]
         client_mac = parsed["chaddr"][:6]
+        if message_type == MSG_RELEASE:
+            server_id = parsed["options"].get(OPT_SERVER_ID)
+            if len(server_id or b"") == 4 and server_id != server_ip_bytes:
+                continue
+            ip_int = ip_by_mac.pop(client_mac, None)
+            if ip_int is not None:
+                free_ips.append(ip_int)
+            print(
+                f"{time.time():.3f} {args.iface} style={parsed['sport']} "
+                f"mac={client_mac.hex(':')} type=7->release ciaddr={parsed['ciaddr']}",
+                flush=True,
+            )
+            continue
         if message_type not in (MSG_DISCOVER, MSG_REQUEST):
             continue
 
         if message_type == MSG_DISCOVER:
             ip_int = ip_by_mac.get(client_mac)
             if ip_int is None:
-                if next_ip > pool_end:
+                if free_ips:
+                    ip_int = free_ips.pop()
+                elif next_ip <= pool_end:
+                    ip_int = next_ip
+                    next_ip += 1
+                else:
                     print("pool exhausted", flush=True)
                     continue
-                ip_int = next_ip
-                next_ip += 1
                 ip_by_mac[client_mac] = ip_int
             reply_type = MSG_OFFER
         else:

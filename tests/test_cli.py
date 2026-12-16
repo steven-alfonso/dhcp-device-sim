@@ -43,7 +43,7 @@ class FakeDhcpServer:
         options = [
             (fleet.OPT_MESSAGE_TYPE, bytes([message_type])),
             (fleet.OPT_SERVER_ID, socket.inet_aton(server_ip or self.server_ip)),
-            (fleet.OPT_LEASE_TIME, struct.pack("!I", 3600)),
+            (fleet.OPT_LEASE_TIME, struct.pack("!I", 600)),
             (fleet.OPT_SUBNET_MASK, socket.inet_aton("255.255.255.0")),
         ]
         reply = fleet.build_frame(
@@ -117,13 +117,35 @@ class PacketTests(unittest.TestCase):
             fleet.client_mac(" 2:00:00:00:00:00", 1)
 
     def test_client_cap_and_mac_range(self) -> None:
-        fleet.FleetConfig(count=1000)
+        config = fleet.FleetConfig(count=1000)
+        self.assertEqual(config.lease_time, 600)
+        self.assertFalse(config.release)
         with self.assertRaises(ValueError):
             fleet.FleetConfig(count=1001)
         with self.assertRaises(ValueError):
             fleet.FleetConfig(count=2, base_mac="02:ff:ff:ff:ff:ff")
         with self.assertRaises(ValueError):
             fleet.FleetConfig(count=1, start_index=0x1000000)
+        with self.assertRaises(ValueError):
+            fleet.FleetConfig(count=1, lease_time=0)
+        with self.assertRaises(ValueError):
+            fleet.FleetConfig(count=1, lease_time=0x100000000)
+
+    def test_lease_time_request_option_default_and_custom(self) -> None:
+        mac = bytes.fromhex("020000000001")
+        default_discover = fleet.parse_dhcp_frame(fleet.build_discover(mac, 1))
+        assert default_discover is not None
+        self.assertEqual(default_discover["options"][fleet.OPT_LEASE_TIME], struct.pack("!I", 600))
+        custom_discover = fleet.parse_dhcp_frame(fleet.build_discover(mac, 1, lease_time=120))
+        assert custom_discover is not None
+        self.assertEqual(custom_discover["options"][fleet.OPT_LEASE_TIME], struct.pack("!I", 120))
+        request = fleet.parse_dhcp_frame(
+            fleet.build_request(mac, 1, "192.0.2.50", "192.0.2.1", lease_time=900)
+        )
+        assert request is not None
+        self.assertEqual(request["options"][fleet.OPT_LEASE_TIME], struct.pack("!I", 900))
+        with self.assertRaises(ValueError):
+            fleet.build_discover(mac, 1, lease_time=0)
 
     def test_discover_round_trip(self) -> None:
         mac = bytes.fromhex("02000000002a")
@@ -222,11 +244,12 @@ class SimulationTests(unittest.TestCase):
         self.assertEqual(summary["failed"], 0)
         self.assertEqual([c.status for c in report.clients], ["ok", "ok", "ok"])
         self.assertEqual([c.ip for c in report.clients], ["192.0.2.1", "192.0.2.2", "192.0.2.3"])
-        self.assertTrue(all(c.lease_time == 3600 for c in report.clients))
+        self.assertTrue(all(c.lease_time == 600 for c in report.clients))
         self.assertTrue(all(c.server_id == "192.0.2.1" for c in report.clients))
         self.assertTrue(all(c.attempts == 2 for c in report.clients))
         types = [packet["message_type"] for packet in server.sent]
         self.assertEqual(types, [1, 3, 1, 3, 1, 3])
+        self.assertNotIn(fleet.MSG_RELEASE, types)
         self.assertEqual(len({packet["xid"] for packet in server.sent}), 3)
         requests = [packet for packet in server.sent if packet["message_type"] == 3]
         for packet in requests:
@@ -301,6 +324,44 @@ class SimulationTests(unittest.TestCase):
         self.assertEqual(result.attempts, 3)
         self.assertIn("no ack after 2 attempts", result.error or "")
         self.assertAlmostEqual(report.duration_s, 2.0, places=3)
+
+    def test_release_sends_dhcp_release_after_success(self) -> None:
+        server = FakeDhcpServer()
+        config = fleet.FleetConfig(count=2, rate=0.0, timeout=0.5, retries=0, seed=6, release=True)
+        report = fleet.simulate(config, transport=server, clock=server.clock)
+        summary = report.summary()
+        self.assertEqual(summary["ok"], 2)
+        self.assertEqual(summary["release"], {"attempted": 2, "sent": 2, "failed": 0})
+        self.assertEqual(report.to_dict()["summary"]["release"], {"attempted": 2, "sent": 2, "failed": 0})
+        releases = [packet for packet in server.sent if packet["message_type"] == fleet.MSG_RELEASE]
+        self.assertEqual(len(releases), 2)
+        self.assertEqual(sorted(packet["ciaddr"] for packet in releases), ["192.0.2.1", "192.0.2.2"])
+        for packet in releases:
+            self.assertEqual(packet["src_ip"], packet["ciaddr"])
+            self.assertEqual(packet["dst_ip"], "192.0.2.1")
+            self.assertEqual(packet["eth_dst"], bytes.fromhex("0200000000fe"))
+            self.assertEqual(packet["options"][fleet.OPT_SERVER_ID], socket.inet_aton("192.0.2.1"))
+            self.assertIn(fleet.OPT_CLIENT_ID, packet["options"])
+            self.assertNotIn(fleet.OPT_REQUESTED_IP, packet["options"])
+        text = fleet.format_summary_report(report)
+        self.assertIn("DHCP release", text)
+        self.assertIn("attempted", text)
+
+    def test_release_failure_is_reported(self) -> None:
+        class ReleaseFailingServer(FakeDhcpServer):
+            def send(self, frame: bytes) -> None:
+                parsed = fleet.parse_dhcp_frame(frame)
+                if parsed is not None and parsed["message_type"] == fleet.MSG_RELEASE:
+                    self.sent.append(parsed)
+                    raise OSError("release send failed")
+                super().send(frame)
+
+        server = ReleaseFailingServer()
+        config = fleet.FleetConfig(count=1, rate=0.0, timeout=0.5, retries=0, seed=7, release=True)
+        report = fleet.simulate(config, transport=server, clock=server.clock)
+        self.assertEqual(report.clients[0].status, "ok")
+        self.assertEqual(report.summary()["release"], {"attempted": 1, "sent": 0, "failed": 1})
+        self.assertIn("DHCP release", fleet.format_summary_report(report))
 
 
 class RenderingTests(unittest.TestCase):
@@ -497,6 +558,44 @@ class MacvlanActionTests(unittest.TestCase):
         self.assertEqual(processes, [])
         self.assertIn("error: boom", stderr.getvalue())
 
+    def test_down_releases_dhclient_before_teardown(self) -> None:
+        args = self.parse_macvlan("down", "--count", "1", "--prefix", "lab", "--release")
+        calls: list[list[str]] = []
+
+        def fake_capture(command: list[str]) -> subprocess.CompletedProcess:
+            calls.append(command)
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        stdout = io.StringIO()
+        with (
+            mock.patch.object(macvlan, "_netns_names", return_value={"lab1"}),
+            mock.patch.object(macvlan, "_host_link_names", return_value=set()),
+            mock.patch.object(macvlan, "_netns_pids", return_value=[1234]),
+            mock.patch.object(macvlan, "_process_comm", return_value="dhclient"),
+            mock.patch.object(macvlan, "_terminate_pids") as terminate,
+            mock.patch.object(macvlan, "_run_capture", side_effect=fake_capture),
+            redirect_stdout(stdout),
+        ):
+            self.assertEqual(macvlan.run_down(args), 0)
+        terminate.assert_called_once_with([1234])
+        self.assertEqual(
+            calls[0],
+            [
+                "ip", "netns", "exec", "lab1", "timeout", "2", "dhclient", "-r",
+                "-pf", "/run/dhcp-sim-lab1.pid", "-lf", "/run/dhcp-sim-lab1.leases", "mv1",
+            ],
+        )
+        self.assertIn(["ip", "netns", "del", "lab1"], calls)
+        self.assertIn("macvlan down DHCP release", stdout.getvalue())
+
+    def test_macvlan_release_requires_down(self) -> None:
+        result = CliTests.run_cli(self, "macvlan", "up", "--dry-run", "--release", "--client", "none")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--release is only valid with macvlan down", result.stderr)
+        down = CliTests.run_cli(self, "macvlan", "down", "--dry-run", "--release", "--count", "1")
+        self.assertEqual(down.returncode, 0, down.stderr)
+        self.assertRegex(down.stdout, r"release\s+yes")
+
     def test_up_counts_failed_dhcp_clients(self) -> None:
         args = self.parse_macvlan("up", "--count", "1", "--prefix", "lab", "--client", "dhclient")
         fake_process = mock.Mock()
@@ -511,7 +610,15 @@ class MacvlanActionTests(unittest.TestCase):
         popen.assert_called_once()
         command = popen.call_args.args[0]
         self.assertIn("dhclient", command)
-        self.assertEqual(command[-2:], ["-1", "mv1"])
+        self.assertEqual(
+            command[-7:],
+            [
+                "dhclient", "-1",
+                "-pf", "/run/dhcp-sim-lab1.pid",
+                "-lf", "/run/dhcp-sim-lab1.leases",
+                "mv1",
+            ],
+        )
         self.assertTrue(popen.call_args.kwargs["start_new_session"])
         self.assertIn("macvlan up summary", stdout.getvalue())
         self.assertIn("failed", stdout.getvalue())
@@ -557,13 +664,22 @@ class CliTests(unittest.TestCase):
     def test_raw_progress_flags_and_validation(self) -> None:
         help_result = self.run_cli("raw", "--help")
         self.assertEqual(help_result.returncode, 0)
-        self.assertIn("--progress-interval", help_result.stdout)
-        self.assertIn("--quiet", help_result.stdout)
+        for flag in ("--progress-interval", "--quiet", "--lease-time", "--release"):
+            self.assertIn(flag, help_result.stdout)
         quiet = self.run_cli("raw", "--dry-run", "--quiet", "--count", "1")
         self.assertEqual(quiet.returncode, 0, quiet.stderr)
         invalid = self.run_cli("raw", "--dry-run", "--progress-interval", "-1")
         self.assertEqual(invalid.returncode, 2)
         self.assertIn("progress-interval", invalid.stderr)
+        release = self.run_cli(
+            "raw", "--dry-run", "--count", "2", "--lease-time", "120", "--release"
+        )
+        self.assertEqual(release.returncode, 0, release.stderr)
+        self.assertRegex(release.stdout, r"lease_time_s\s+120")
+        self.assertRegex(release.stdout, r"release\s+yes")
+        bad_lease = self.run_cli("raw", "--dry-run", "--count", "1", "--lease-time", "0")
+        self.assertEqual(bad_lease.returncode, 2)
+        self.assertIn("lease time must be between", bad_lease.stderr)
 
     def test_raw_rejects_bad_config(self) -> None:
         result = self.run_cli("raw", "--dry-run", "--count", "0")
@@ -683,7 +799,11 @@ class CliTests(unittest.TestCase):
         self.assertIn("+ ip link add mv1 link eth0 type macvlan mode bridge", up.stdout)
         self.assertIn("ip link set mv1 address 02:00:00:00:00:01", up.stdout)
         self.assertIn("ip netns exec lab2 ip link set mv2 up", up.stdout)
-        self.assertIn("ip netns exec lab2 timeout 60 dhclient -1 mv2 &", up.stdout)
+        self.assertIn(
+            "ip netns exec lab2 timeout 60 dhclient -1 "
+            "-pf /run/dhcp-sim-lab2.pid -lf /run/dhcp-sim-lab2.leases mv2 &",
+            up.stdout,
+        )
         self.assertIn("macvlan up dry-run summary", up.stdout)
 
         down = self.run_cli("macvlan", "down", "--dry-run", "--count", "2", "--prefix", "lab")
