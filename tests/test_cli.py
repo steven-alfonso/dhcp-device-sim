@@ -1158,6 +1158,15 @@ class CliTests(unittest.TestCase):
             compile(source, str(path), "exec")
             self.assertTrue(source.strip(), path)
 
+    def test_e2e_script_syntax(self) -> None:
+        result = subprocess.run(
+            ["bash", "-n", str(ROOT / "tests" / "e2e" / "run-e2e.sh")],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,7 @@ Use this only on an isolated test VLAN and a DHCP scope you control. Hundreds of
 - Root for `dhcp-sim macvlan`.
 - `perfdhcp` on `PATH` for `dhcp-sim perfdhcp` (from the ISC Kea tools; package name varies by distro).
 - `ip` from iproute2, plus `dhclient` or `udhcpc` and `timeout` for `dhcp-sim macvlan up`.
+- Optional: `just` on `PATH` for the `just test` and `just test-e2e` shortcuts. The underlying commands work without it.
 
 ## Quick start
 
@@ -185,16 +186,29 @@ Dry-run terminal screenshots are in `docs/screenshots/`:
 
 ## Development and verification
 
-Run the tests from the repository root. They do not require root, a live network, or external Python packages.
+Run the deterministic test suite from the repository root. It does not require root, a live network, containers, or external Python packages.
 
 ```bash
+just test
+# Equivalent:
 python3 -m unittest discover -s tests -v
-python3 -m py_compile dhcp-sim lib/*.py
 ```
 
-The tests cover MAC generation and caps, DHCP frame encoding/decoding including malformed packets, requested lease time and DHCPRELEASE packet generation, release failure reporting, an in-memory DORA handshake and timeout path, JSON report shape, pure progress/summary table rendering, non-TTY progress rendering, dry-run tables/footers for all subcommands, shared validation, and mocked macvlan status/down/up/rollback and release behavior. The live raw-socket and macvlan paths require a privileged lab interface, so verify them there after any change to packet handling, status parsing, or command construction.
+The tests cover MAC generation and caps, DHCP frame encoding/decoding including malformed packets, requested lease time and DHCPRELEASE packet generation, release failure reporting, an in-memory DORA handshake and timeout path, JSON report shape, pure progress/summary table rendering, non-TTY progress rendering, dry-run tables/footers for all subcommands, shared validation, and mocked macvlan status/down/up/rollback and release behavior. `just test` is the regular deterministic test target; `just test-e2e` runs the slower integration lab.
 
-For a repeatable non-dry-run lab inside a rootless Podman container, including the fake DHCP server network, expected leases, timeout checks, cleanup, and caveats, see [TESTING.md](TESTING.md).
+For the repeatable non-dry-run lab inside a rootless Podman container, run:
+
+```bash
+just test-e2e
+```
+
+`just test-e2e` runs `tests/e2e/run-e2e.sh`, which provisions a fresh isolated container, installs the lab tools inside it, starts the fake DHCP server network, checks raw/macvlan/perfdhcp behavior, and removes the container. It requires Podman and network access for apt inside the container. For the manual step-by-step version, expected leases, timeout checks, cleanup, and caveats, see [TESTING.md](TESTING.md). The live raw-socket and macvlan paths require a privileged lab interface, so verify them there after any change to packet handling, status parsing, or command construction.
+
+For a syntax-only compile check without running tests:
+
+```bash
+python3 -m py_compile dhcp-sim lib/*.py tests/lab/fake_dhcp_server.py
+```
 
 ## Layout
 
@@ -204,8 +218,10 @@ For a repeatable non-dry-run lab inside a rootless Podman container, including t
 - `lib/dhcp_fleet.py`: stdlib DHCPv4 wire format, transaction state machine, progress/summary renderers, and JSON reporting.
 - `lib/perfdhcp.py`: argument validation for the `perfdhcp` wrapper, configuration table, and command construction.
 - `lib/macvlan.py`: macvlan namespace lifecycle, tables, rollback, process cleanup, and status parsing.
-- `tests/test_cli.py`: unit tests, a fake DHCP transport, and mocked macvlan action tests.
+- `tests/test_cli.py`: regular deterministic unit tests, a fake DHCP transport, and mocked macvlan action tests.
+- `tests/e2e/run-e2e.sh`: container-based E2E integration runner used by `just test-e2e`.
 - `tests/lab/fake_dhcp_server.py`: minimal stdlib DHCPv4 server for the fake-network lab.
+- `justfile`: `just test` runs the regular deterministic suite; `just test-e2e` runs the container lab.
 - `TESTING.md`: repeatable fake-network non-dry-run test steps in an isolated Podman container.
 - `docs/screenshots/`: rendered dry-run terminal screenshots.
 - `AGENTS.md`: repo instructions for coding agents.

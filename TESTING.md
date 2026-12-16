@@ -2,7 +2,15 @@
 
 Use this lab to exercise the non-dry-run paths (`raw`, `macvlan up/status/down`, and the `perfdhcp` wrapper) inside an isolated rootless Podman container. It creates a fake L2 network with veth pairs and a bridge, plus a small Python DHCPv4 server from `tests/lab/fake_dhcp_server.py`. Nothing here touches host interfaces.
 
-These are integration/smoke checks, not a replacement for the unit tests in `python3 -m unittest discover -s tests -v`.
+These are integration/smoke checks, not a replacement for the deterministic unit tests in `just test` (`python3 -m unittest discover -s tests -v`).
+
+Run all steps automatically in a fresh rootless Podman container with:
+
+```bash
+just test-e2e
+```
+
+That runs `tests/e2e/run-e2e.sh`, checks the same raw, timeout, release, macvlan, client-none, and perfdhcp behaviors, and removes the container on exit. It requires Podman and network access for apt inside the container. The manual walkthrough below is useful when debugging a failure or adapting the lab.
 
 ## 1. Start the lab container
 

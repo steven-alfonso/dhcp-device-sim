@@ -11,11 +11,19 @@ Run only against an isolated test VLAN and DHCP scope the operator controls. Def
 Run these before claiming a change works:
 
 ```bash
-python3 -m unittest discover -s tests -v
-python3 -m py_compile dhcp-sim lib/*.py
+just test
+python3 -m py_compile dhcp-sim lib/*.py tests/lab/fake_dhcp_server.py
 ```
 
-These checks do not require root, raw sockets, `perfdhcp`, or a live interface. The real `raw` and `macvlan` paths need a privileged lab machine; say so instead of claiming live verification from unit tests alone. For a repeatable non-dry-run fake-network smoke test inside an isolated rootless Podman container, follow [TESTING.md](TESTING.md), which uses `tests/lab/fake_dhcp_server.py` and does not touch host interfaces. To inspect output and command construction without a network, use:
+`just test` is the regular deterministic test target. It runs `python3 -m unittest discover -s tests -v` and does not require root, raw sockets, `perfdhcp`, containers, or a live interface.
+
+For the more involved integration checks, run the container lab:
+
+```bash
+just test-e2e
+```
+
+`just test-e2e` runs `tests/e2e/run-e2e.sh` in a fresh rootless Podman container; it requires Podman and network access for apt inside the container, touches no host interfaces, and removes the container afterward. Manual steps are in [TESTING.md](TESTING.md), which uses `tests/lab/fake_dhcp_server.py`. The real `raw` and `macvlan` paths need a privileged lab machine; say so instead of claiming live verification from unit tests alone. To inspect output and command construction without a network, use:
 
 ```bash
 ./dhcp-sim raw --dry-run --count 3
@@ -34,8 +42,10 @@ These checks do not require root, raw sockets, `perfdhcp`, or a live interface. 
 - `lib/perfdhcp.py` owns `perfdhcp` argument parsing/validation, configuration/preflight table, argv construction, and exec behavior.
 - `lib/macvlan.py` owns macvlan argument validation, configuration/plan/progress/status/down tables, namespace lifecycle, preflight conflict checks, rollback, signal escalation, and leftover host interface cleanup.
 - `tests/test_cli.py` owns behavior tests. `FakeDhcpServer` provides an in-memory transport with a fake clock so the DORA state machine, retry path, progress snapshots, lease-time option, and DHCPRELEASE paths run without a network; rendering tests cover table alignment and non-TTY output; mocked tests cover macvlan status/down/up/rollback and release behavior.
+- `tests/e2e/run-e2e.sh` owns the automated container-based E2E runner behind `just test-e2e`; it checks the fake-network lab invariants and cleans up its container.
 - `tests/lab/fake_dhcp_server.py` is the minimal stdlib DHCPv4 server used by the fake-network smoke test; it handles raw-client port 68 traffic, `perfdhcp` port 67 traffic, and DHCPRELEASE, with a 600 second (10 minute) default lease.
-- `TESTING.md` owns the step-by-step non-dry-run fake-network test procedure in an isolated rootless Podman container, including expected results and lab-only caveats.
+- `justfile` owns the `test` recipe (regular deterministic unit tests) and `test-e2e` recipe (container integration lab); `just` with no arguments runs `test`.
+- `TESTING.md` owns the manual step-by-step non-dry-run fake-network test procedure in an isolated rootless Podman container, including expected results and lab-only caveats; `just test-e2e` automates it.
 - `README.md` owns user-facing usage and the validation checklist. Keep CLI help, README examples, and tests in sync when flags or output tables change.
 
 ## Invariants to preserve
@@ -50,6 +60,7 @@ These checks do not require root, raw sockets, `perfdhcp`, or a live interface. 
 - JSON reports contain top-level `summary` and `clients`; keep statuses explicit (`ok`, `timeout`, `nak`, `bad_offer`, `send_error`) rather than collapsing failures. ACKs must match the offered IP and selected server ID; mismatched ACKs are ignored. When `--release` is requested, `summary.release` has `attempted`, `sent`, and `failed`; otherwise the JSON shape stays unchanged. Human-readable table output must not otherwise change the JSON shape.
 - Default human-facing output is aligned ASCII tables across `raw`, `perfdhcp`, and `macvlan`. Progress views cap client detail to a small bounded sample so hundreds of clients stay readable, and non-TTY progress output must not use ANSI redraw escapes or interleave badly with the final summary.
 - `dhcp-sim perfdhcp` prints a configuration/preflight table and must not change the `perfdhcp` argv semantics. Dry-run must remain safe without root, external tools, or interfaces.
+- Keep `just test` deterministic and hermetic: regular unit tests must not need root, containers, network, `perfdhcp`, or external Python packages. Put slower container/live checks behind `just test-e2e` and `tests/e2e/run-e2e.sh`, and keep them cleaning up their container even on failure.
 
 ## Making changes
 
