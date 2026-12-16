@@ -1,3 +1,4 @@
+import io
 import shlex
 import socket
 import struct
@@ -5,12 +6,16 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "lib"))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-import dhcp_fleet as fleet  # noqa: E402
+from lib import dhcp_fleet as fleet  # noqa: E402
+from lib import macvlan  # noqa: E402
 
 CLI = str(ROOT / "dhcp-sim")
 
@@ -298,6 +303,220 @@ class SimulationTests(unittest.TestCase):
         self.assertAlmostEqual(report.duration_s, 2.0, places=3)
 
 
+class RenderingTests(unittest.TestCase):
+    def test_progress_snapshot_table_is_aligned(self) -> None:
+        snapshot = fleet.ProgressSnapshot(
+            elapsed_s=1.25,
+            started=12,
+            leased=9,
+            failed=1,
+            pending=2,
+            total=300,
+            rows=(
+                fleet.ProgressRow(1, "02:00:00:00:00:01", "ok", "192.0.2.1", 12.34),
+                fleet.ProgressRow(12, "02:00:00:00:00:0c", "request", "192.0.2.12", None),
+                fleet.ProgressRow(13, "02:00:00:00:00:0d", "timeout", "-", 2000.0),
+            ),
+        )
+        text = fleet.format_progress_snapshot(snapshot)
+        self.assertIn("dhcp-sim raw progress", text)
+        lines = text.splitlines()
+        header_index = next(i for i, line in enumerate(lines) if line.startswith("index"))
+        self.assertEqual(lines[header_index].split(), ["index", "mac", "state", "ip", "latency"])
+        separator_parts = lines[header_index + 1].split()
+        self.assertEqual(len(separator_parts), 5)
+        self.assertTrue(all(set(part) == {"-"} for part in separator_parts))
+        self.assertEqual(
+            lines[header_index + 2].split(),
+            ["1", "02:00:00:00:00:01", "ok", "192.0.2.1", "12.3ms"],
+        )
+        self.assertEqual(
+            lines[header_index + 3].split(),
+            ["12", "02:00:00:00:00:0c", "request", "192.0.2.12", "-"],
+        )
+        self.assertEqual(
+            lines[header_index + 4].split(),
+            ["13", "02:00:00:00:00:0d", "timeout", "-", "2000.0ms"],
+        )
+        count_header = next(i for i, line in enumerate(lines) if line.startswith("elapsed"))
+        self.assertEqual(lines[count_header + 2].split(), ["1.2s", "12", "9", "1", "2", "300"])
+
+    def test_summary_report_includes_counts_and_first_failure(self) -> None:
+        report = fleet.FleetReport(
+            clients=[
+                fleet.ClientResult(
+                    index=1,
+                    mac="02:00:00:00:00:01",
+                    status="ok",
+                    ip="192.0.2.1",
+                    attempts=2,
+                    latency_ms=10.5,
+                ),
+                fleet.ClientResult(
+                    index=2,
+                    mac="02:00:00:00:00:02",
+                    status="timeout",
+                    attempts=3,
+                    latency_ms=3000.0,
+                    error="no offer after 3 attempts",
+                ),
+            ],
+            duration_s=3.0,
+        )
+        text = fleet.format_summary_report(report)
+        self.assertIn("dhcp-sim raw summary", text)
+        self.assertIn("3.000", text)
+        self.assertIn("Failures by status", text)
+        self.assertIn("First failure", text)
+        self.assertIn("02:00:00:00:00:02", text)
+        self.assertIn("no offer after 3 attempts", text)
+        self.assertNotIn("02:00:00:00:00:01", text)
+
+    def test_simulate_emits_bounded_progress_snapshots(self) -> None:
+        server = FakeDhcpServer()
+        snapshots: list[fleet.ProgressSnapshot] = []
+        config = fleet.FleetConfig(count=6, rate=20.0, timeout=0.5, retries=0, seed=3)
+        report = fleet.simulate(
+            config,
+            transport=server,
+            clock=server.clock,
+            on_progress=snapshots.append,
+            progress_interval=0.05,
+        )
+        self.assertEqual(report.summary()["ok"], 6)
+        self.assertGreaterEqual(len(snapshots), 2)
+        self.assertTrue(all(snapshot.total == 6 for snapshot in snapshots))
+        self.assertTrue(all(len(snapshot.rows) <= 8 for snapshot in snapshots))
+        self.assertTrue(any(snapshot.leased > 0 for snapshot in snapshots))
+        self.assertTrue(all(row.mac.startswith("02:00:00:00:00:") for s in snapshots for row in s.rows))
+
+    def test_non_tty_progress_renderer_has_no_ansi_and_separates_blocks(self) -> None:
+        stream = io.StringIO()
+        renderer = fleet.LiveProgressRenderer(stream=stream, interactive=False)
+        snapshot = fleet.ProgressSnapshot(
+            elapsed_s=0.5,
+            started=1,
+            leased=0,
+            failed=0,
+            pending=1,
+            total=1,
+            rows=(fleet.ProgressRow(1, "02:00:00:00:00:01", "discover"),),
+        )
+        renderer(snapshot)
+        renderer(snapshot)
+        renderer.finish()
+        output = stream.getvalue()
+        self.assertNotIn("\x1b", output)
+        self.assertEqual(output.count("dhcp-sim raw progress"), 2)
+        self.assertIn("discover", output)
+
+    def test_macvlan_ipv4_address_parser(self) -> None:
+        output = (
+            "3: mv1    inet 192.0.2.11/24 scope global mv1\\       valid_lft forever preferred_lft forever\n"
+            "3: mv1    inet 192.0.2.12/24 scope global secondary mv1\\       valid_lft forever preferred_lft forever\n"
+        )
+        self.assertEqual(macvlan.parse_ipv4_addresses(output), "192.0.2.11,192.0.2.12")
+        self.assertEqual(macvlan.parse_ipv4_addresses(""), "")
+
+
+class MacvlanActionTests(unittest.TestCase):
+    def parse_macvlan(self, *args: str):
+        return macvlan.build_parser().parse_args(list(args))
+
+    def test_status_renders_table_and_counts(self) -> None:
+        args = self.parse_macvlan("status", "--count", "2", "--prefix", "lab")
+        responses = [
+            subprocess.CompletedProcess(
+                ["ip"],
+                0,
+                "2: mv1    inet 192.0.2.11/24 scope global mv1\\       valid_lft forever\n",
+                "",
+            ),
+            subprocess.CompletedProcess(["ip"], 0, "", ""),
+        ]
+        stdout = io.StringIO()
+        with (
+            mock.patch.object(macvlan, "_netns_names", return_value={"lab1", "lab2"}),
+            mock.patch.object(macvlan, "_run_capture", side_effect=responses),
+            redirect_stdout(stdout),
+        ):
+            self.assertEqual(macvlan.run_status(args), 0)
+        output = stdout.getvalue()
+        self.assertIn("macvlan status", output)
+        self.assertIn("192.0.2.11", output)
+        self.assertIn("leased", output)
+        self.assertIn("no-lease", output)
+        self.assertEqual(output.splitlines()[-1].split(), ["2", "1", "1", "0", "0"])
+
+    def test_down_removes_namespaces_and_leftover_host_links(self) -> None:
+        args = self.parse_macvlan("down", "--count", "2", "--prefix", "lab")
+        calls: list[list[str]] = []
+
+        def fake_capture(command: list[str]) -> subprocess.CompletedProcess:
+            calls.append(command)
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        stdout = io.StringIO()
+        with (
+            mock.patch.object(macvlan, "_netns_names", return_value={"lab1"}),
+            mock.patch.object(macvlan, "_host_link_names", return_value={"mv2"}),
+            mock.patch.object(macvlan, "_netns_pids", return_value=[1234]),
+            mock.patch.object(macvlan, "_terminate_pids") as terminate,
+            mock.patch.object(macvlan, "_run_capture", side_effect=fake_capture),
+            redirect_stdout(stdout),
+        ):
+            self.assertEqual(macvlan.run_down(args), 0)
+        terminate.assert_called_once_with([1234])
+        self.assertIn(["ip", "netns", "del", "lab1"], calls)
+        self.assertIn(["ip", "link", "del", "mv2"], calls)
+        self.assertIn("macvlan down summary", stdout.getvalue())
+        self.assertIn("macvlan down removed clients (sample)", stdout.getvalue())
+
+    def test_up_rolls_back_on_partial_failure(self) -> None:
+        args = self.parse_macvlan("up", "--count", "2", "--prefix", "lab", "--client", "none")
+        calls: list[list[str]] = []
+
+        def fail_third(command: list[str]) -> None:
+            calls.append(command)
+            if len(calls) == 3:
+                raise RuntimeError("boom")
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(macvlan, "_run_checked", side_effect=fail_third),
+            mock.patch.object(macvlan, "_rollback") as rollback,
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            self.assertEqual(macvlan.run_up(args, "none"), 1)
+        rollback.assert_called_once()
+        namespaces, links, processes = rollback.call_args.args
+        self.assertEqual(namespaces, ["lab1"])
+        self.assertEqual(links, ["mv1"])
+        self.assertEqual(processes, [])
+        self.assertIn("error: boom", stderr.getvalue())
+
+    def test_up_counts_failed_dhcp_clients(self) -> None:
+        args = self.parse_macvlan("up", "--count", "1", "--prefix", "lab", "--client", "dhclient")
+        fake_process = mock.Mock()
+        fake_process.wait.return_value = 1
+        stdout = io.StringIO()
+        with (
+            mock.patch.object(macvlan, "_run_checked"),
+            mock.patch.object(macvlan.subprocess, "Popen", return_value=fake_process) as popen,
+            redirect_stdout(stdout),
+        ):
+            self.assertEqual(macvlan.run_up(args, "dhclient"), 1)
+        popen.assert_called_once()
+        command = popen.call_args.args[0]
+        self.assertIn("dhclient", command)
+        self.assertEqual(command[-2:], ["-1", "mv1"])
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+        self.assertIn("macvlan up summary", stdout.getvalue())
+        self.assertIn("failed", stdout.getvalue())
+
+
 class CliTests(unittest.TestCase):
     def run_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run([CLI, *args], text=True, capture_output=True, check=False)
@@ -317,6 +536,8 @@ class CliTests(unittest.TestCase):
             "raw", "--dry-run", "--count", "2", "--seed", "1", "--rate", "0", "--iface", "eth0"
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("dhcp-sim raw dry-run", result.stdout)
+        self.assertIn("Sample clients", result.stdout)
         lines = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
         self.assertEqual(lines["first_mac"], "02:00:00:00:00:01")
         self.assertEqual(lines["last_mac"], "02:00:00:00:00:02")
@@ -325,6 +546,24 @@ class CliTests(unittest.TestCase):
         self.assertIsNotNone(parsed)
         assert parsed is not None
         self.assertEqual(parsed["message_type"], fleet.MSG_DISCOVER)
+
+    def test_raw_dry_run_sample_table_is_bounded(self) -> None:
+        result = self.run_cli("raw", "--dry-run", "--count", "300", "--seed", "1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        sample = result.stdout.split("Sample clients\n", 1)[1].split("\n\n", 1)[0]
+        self.assertEqual(len(sample.splitlines()), 7)
+        self.assertIn("02:00:00:00:01:2c", sample)
+
+    def test_raw_progress_flags_and_validation(self) -> None:
+        help_result = self.run_cli("raw", "--help")
+        self.assertEqual(help_result.returncode, 0)
+        self.assertIn("--progress-interval", help_result.stdout)
+        self.assertIn("--quiet", help_result.stdout)
+        quiet = self.run_cli("raw", "--dry-run", "--quiet", "--count", "1")
+        self.assertEqual(quiet.returncode, 0, quiet.stderr)
+        invalid = self.run_cli("raw", "--dry-run", "--progress-interval", "-1")
+        self.assertEqual(invalid.returncode, 2)
+        self.assertIn("progress-interval", invalid.stderr)
 
     def test_raw_rejects_bad_config(self) -> None:
         result = self.run_cli("raw", "--dry-run", "--count", "0")
@@ -361,8 +600,26 @@ class CliTests(unittest.TestCase):
             "avalanche",
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(result.stdout.startswith("+ "))
-        argv = shlex.split(result.stdout[2:])
+        self.assertIn("perfdhcp configuration", result.stdout)
+        for expected in (
+            "target",
+            "192.0.2.10",
+            "interface",
+            "eth0",
+            "clients",
+            "exchanges",
+            "rate_per_s",
+            "estimated_duration",
+            "6.0s",
+            "initial_only",
+            "yes",
+            "scenario",
+            "avalanche",
+        ):
+            self.assertIn(expected, result.stdout)
+        self.assertIn("dry-run: perfdhcp command", result.stdout)
+        command_line = next(line for line in result.stdout.splitlines() if line.startswith("+ "))
+        argv = shlex.split(command_line[2:])
         self.assertEqual(
             argv,
             [
@@ -397,7 +654,9 @@ class CliTests(unittest.TestCase):
         self.assertIn("--clients must be between 1 and 1000", too_many.stderr)
         option_like = self.run_cli("perfdhcp", "--dry-run", "--server", "-h")
         self.assertEqual(option_like.returncode, 2)
-        self.assertIn("invalid --server", option_like.stderr)
+        invalid_equals = self.run_cli("perfdhcp", "--dry-run", "--server=-h")
+        self.assertEqual(invalid_equals.returncode, 2)
+        self.assertIn("invalid --server", invalid_equals.stderr)
         at_limit = self.run_cli("perfdhcp", "--dry-run", "--server", "192.0.2.10", "--clients", "1000")
         self.assertEqual(at_limit.returncode, 0, at_limit.stderr)
 
@@ -416,22 +675,60 @@ class CliTests(unittest.TestCase):
             "dhclient",
         )
         self.assertEqual(up.returncode, 0, up.stderr)
+        self.assertIn("macvlan up configuration", up.stdout)
+        self.assertIn("dry-run planned clients (sample)", up.stdout)
+        self.assertIn("planned", up.stdout)
         self.assertIn("+ ip netns add lab1", up.stdout)
         self.assertIn("+ ip netns add lab2", up.stdout)
         self.assertIn("+ ip link add mv1 link eth0 type macvlan mode bridge", up.stdout)
         self.assertIn("ip link set mv1 address 02:00:00:00:00:01", up.stdout)
         self.assertIn("ip netns exec lab2 ip link set mv2 up", up.stdout)
         self.assertIn("ip netns exec lab2 timeout 60 dhclient -1 mv2 &", up.stdout)
+        self.assertIn("macvlan up dry-run summary", up.stdout)
 
         down = self.run_cli("macvlan", "down", "--dry-run", "--count", "2", "--prefix", "lab")
         self.assertEqual(down.returncode, 0, down.stderr)
+        self.assertIn("macvlan down configuration", down.stdout)
+        self.assertIn("dry-run removal plan (sample)", down.stdout)
+        self.assertIn("would-remove", down.stdout)
+        self.assertIn("02:00:00:00:00:02", down.stdout)
         self.assertIn("ip netns pids lab1 | xargs -r kill", down.stdout)
         self.assertIn("+ ip netns del lab1", down.stdout)
         self.assertIn("+ ip netns del lab2", down.stdout)
+        self.assertIn("macvlan down dry-run summary", down.stdout)
 
         status = self.run_cli("macvlan", "status", "--dry-run", "--count", "1", "--prefix", "lab")
         self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertIn("macvlan status configuration", status.stdout)
+        self.assertIn("dry-run status plan (sample)", status.stdout)
+        self.assertIn("namespace", status.stdout)
+        self.assertIn("interface", status.stdout)
+        self.assertIn("02:00:00:00:00:01", status.stdout)
         self.assertIn("+ ip netns exec lab1 ip -4 -o addr show", status.stdout)
+        self.assertIn("macvlan status dry-run summary", status.stdout)
+
+    def test_macvlan_dry_run_is_bounded_for_large_counts(self) -> None:
+        up = self.run_cli(
+            "macvlan", "up", "--dry-run", "--count", "300", "--prefix", "lab", "--client", "dhclient"
+        )
+        self.assertEqual(up.returncode, 0, up.stderr)
+        self.assertIn("02:00:00:00:00:01", up.stdout)
+        self.assertIn("02:00:00:00:01:2c", up.stdout)
+        self.assertIn("omitted command output for 295", up.stdout)
+        self.assertLess(len(up.stdout.splitlines()), 100)
+
+        status = self.run_cli("macvlan", "status", "--dry-run", "--count", "300", "--prefix", "lab")
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertIn("dry-run status plan (sample)", status.stdout)
+        self.assertIn("02:00:00:00:01:2c", status.stdout)
+        self.assertLess(len(status.stdout.splitlines()), 50)
+
+        down = self.run_cli("macvlan", "down", "--dry-run", "--count", "300", "--prefix", "lab")
+        self.assertEqual(down.returncode, 0, down.stderr)
+        self.assertIn("dry-run removal plan (sample)", down.stdout)
+        self.assertIn("02:00:00:00:01:2c", down.stdout)
+        self.assertIn("omitted command output for 295", down.stdout)
+        self.assertLess(len(down.stdout.splitlines()), 80)
 
     def test_macvlan_rejects_bad_base_mac(self) -> None:
         result = self.run_cli(
@@ -462,11 +759,13 @@ class CliTests(unittest.TestCase):
         self.assertEqual(at_limit.returncode, 0, at_limit.stderr)
 
     def test_macvlan_rejects_dash_prefix(self) -> None:
-        result = self.run_cli("macvlan", "status", "--dry-run", "--count", "1", "--prefix", "-bad")
+        option_like = self.run_cli("macvlan", "status", "--dry-run", "--count", "1", "--prefix", "-bad")
+        self.assertEqual(option_like.returncode, 2)
+        result = self.run_cli("macvlan", "status", "--dry-run", "--count", "1", "--prefix=-bad")
         self.assertEqual(result.returncode, 2)
         self.assertIn("--prefix must start", result.stderr)
 
-    def test_bash_and_python_mac_generation_match(self) -> None:
+    def test_cli_and_python_mac_generation_match(self) -> None:
         base = "06:11:22:00:00:00"
         start = 250
         result = self.run_cli(
@@ -478,9 +777,11 @@ class CliTests(unittest.TestCase):
             expected = fleet.client_mac(base, start + offset)
             self.assertIn(f"ip link set mv{start + offset} address {expected}", result.stdout)
 
-    def test_bash_syntax(self) -> None:
-        result = subprocess.run(["bash", "-n", CLI], text=True, capture_output=True, check=False)
-        self.assertEqual(result.returncode, 0, result.stderr)
+    def test_python_sources_compile(self) -> None:
+        for path in (ROOT / "dhcp-sim", *sorted((ROOT / "lib").glob("*.py"))):
+            source = path.read_text()
+            compile(source, str(path), "exec")
+            self.assertTrue(source.strip(), path)
 
 
 if __name__ == "__main__":

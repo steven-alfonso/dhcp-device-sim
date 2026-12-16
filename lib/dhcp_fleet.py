@@ -7,7 +7,6 @@ import argparse
 import json
 import math
 import random
-import re
 import select
 import socket
 import struct
@@ -15,7 +14,9 @@ import sys
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import Callable, Protocol, Sequence, TextIO
+
+from .common import MAX_CLIENTS, MAX_CLIENT_INDEX, client_mac, format_table
 
 ETH_P_ALL = 0x0003
 ETH_P_IP = 0x0800
@@ -23,8 +24,6 @@ DHCP_MAGIC = b"\x63\x82\x53\x63"
 BROADCAST_MAC = b"\xff" * 6
 BROADCAST_IP = "255.255.255.255"
 ZERO_IP = "0.0.0.0"
-MAX_CLIENTS = 1000
-MAX_CLIENT_INDEX = 0xFFFFFF
 
 MSG_DISCOVER = 1
 MSG_OFFER = 2
@@ -42,38 +41,6 @@ OPT_PARAMETER_LIST = 55
 OPT_CLIENT_ID = 61
 
 PARAMETER_LIST = bytes([OPT_SUBNET_MASK, OPT_ROUTER, 6, OPT_LEASE_TIME])
-
-
-def mac_to_int(text: str) -> int:
-    parts = text.split(":")
-    if len(parts) != 6 or any(re.fullmatch(r"[0-9A-Fa-f]{2}", part) is None for part in parts):
-        raise ValueError(f"invalid MAC address: {text!r}")
-    value = 0
-    for part in parts:
-        value = (value << 8) | int(part, 16)
-    return value
-
-
-def int_to_mac(value: int) -> str:
-    return ":".join(f"{(value >> shift) & 0xFF:02x}" for shift in (40, 32, 24, 16, 8, 0))
-
-
-def client_mac(base_mac: str, index: int) -> str:
-    if not 1 <= index <= MAX_CLIENT_INDEX:
-        raise ValueError("client index must be between 1 and 16777215")
-    base = mac_to_int(base_mac)
-    first = (base >> 40) & 0xFF
-    if first & 0x01:
-        raise ValueError("base MAC must be unicast")
-    if not first & 0x02:
-        raise ValueError("base MAC must be locally administered (for example 02:00:00:00:00:00)")
-    value = base + index
-    if value >= 1 << 48:
-        raise ValueError("MAC range overflows 48 bits")
-    result_first = (value >> 40) & 0xFF
-    if result_first & 0x03 != 0x02:
-        raise ValueError("generated MAC left the locally administered unicast range")
-    return int_to_mac(value)
 
 
 def internet_checksum(data: bytes) -> int:
@@ -396,6 +363,139 @@ class FleetReport:
         }
 
 
+@dataclass(frozen=True)
+class ProgressRow:
+    index: int
+    mac: str
+    state: str
+    ip: str = "-"
+    latency_ms: float | None = None
+
+
+@dataclass(frozen=True)
+class ProgressSnapshot:
+    elapsed_s: float
+    started: int
+    leased: int
+    failed: int
+    pending: int
+    total: int
+    rows: tuple[ProgressRow, ...]
+
+
+def format_latency(value: float | None) -> str:
+    return "-" if value is None else f"{value:.1f}ms"
+
+
+def format_progress_snapshot(snapshot: ProgressSnapshot) -> str:
+    """Render one live progress view: aggregate counts plus bounded client rows."""
+    lines = ["dhcp-sim raw progress"]
+    lines.extend(
+        format_table(
+            ["elapsed", "started", "leased", "failed", "pending", "total"],
+            [
+                [
+                    f"{snapshot.elapsed_s:.1f}s",
+                    snapshot.started,
+                    snapshot.leased,
+                    snapshot.failed,
+                    snapshot.pending,
+                    snapshot.total,
+                ]
+            ],
+            ">>>>>>",
+        )
+    )
+    lines.append("")
+    lines.append("Sample clients")
+    client_rows: list[list[object]] = [
+        [row.index, row.mac, row.state, row.ip or "-", format_latency(row.latency_ms)]
+        for row in snapshot.rows
+    ]
+    if not client_rows:
+        client_rows = [["-", "-", "-", "-", "-"]]
+    lines.extend(format_table(["index", "mac", "state", "ip", "latency"], client_rows, "><<<<"))
+    return "\n".join(lines)
+
+
+def format_summary_report(report: FleetReport) -> str:
+    """Render the final raw-run summary with failure details."""
+    summary = report.summary()
+    lines = ["dhcp-sim raw summary"]
+    lines.extend(
+        format_table(
+            ["metric", "value"],
+            [
+                ["total", summary["total"]],
+                ["ok", summary["ok"]],
+                ["failed", summary["failed"]],
+                ["duration_s", f"{summary['duration_s']:.3f}"],
+            ],
+            "<>",
+        )
+    )
+    lines.append("")
+    lines.append("Failures by status")
+    failure_rows: list[list[object]] = [
+        [status, count] for status, count in sorted(summary["failures_by_status"].items())
+    ]
+    if not failure_rows:
+        failure_rows = [["none", 0]]
+    lines.extend(format_table(["status", "count"], failure_rows, "<>"))
+    lines.append("")
+    lines.append("First failure")
+    first = next((client for client in report.clients if client.status != "ok"), None)
+    if first is None:
+        lines.append("none")
+    else:
+        lines.extend(
+            format_table(
+                ["field", "value"],
+                [
+                    ["index", first.index],
+                    ["mac", first.mac],
+                    ["status", first.status],
+                    ["attempts", first.attempts],
+                    ["ip", first.ip or "-"],
+                    ["latency_ms", "-" if first.latency_ms is None else f"{first.latency_ms:.3f}"],
+                    ["error", first.error or "-"],
+                ],
+                "<>",
+            )
+        )
+    return "\n".join(lines)
+
+
+class LiveProgressRenderer:
+    """Print progress snapshots without interleaving them with the final summary."""
+
+    def __init__(
+        self,
+        stream: TextIO | None = None,
+        interactive: bool | None = None,
+    ) -> None:
+        self.stream = stream if stream is not None else sys.stdout
+        self.interactive = self.stream.isatty() if interactive is None else interactive
+        self.previous_lines = 0
+        self.emitted = False
+
+    def __call__(self, snapshot: ProgressSnapshot) -> None:
+        text = format_progress_snapshot(snapshot)
+        if self.interactive and self.previous_lines:
+            self.stream.write(f"\x1b[{self.previous_lines}A\x1b[J")
+        elif not self.interactive and self.emitted:
+            self.stream.write("\n")
+        self.stream.write(text + "\n")
+        self.stream.flush()
+        self.previous_lines = text.count("\n") + 1
+        self.emitted = True
+
+    def finish(self) -> None:
+        if self.emitted:
+            self.stream.write("\n")
+            self.stream.flush()
+
+
 @dataclass
 class _Pending:
     plan: ClientPlan
@@ -444,15 +544,92 @@ class PacketSocket:
         self.sock.close()
 
 
+def build_progress_snapshot(
+    plans: Sequence[ClientPlan],
+    results: dict[int, ClientResult],
+    pending: dict[int, _Pending],
+    launched: int,
+    elapsed_s: float,
+    detail_limit: int = 8,
+) -> ProgressSnapshot:
+    """Build a bounded progress snapshot: key clients (first, active, failures, recent)."""
+    active: dict[int, _Pending] = {item.plan.index: item for item in pending.values()}
+    by_index = {plan.index: plan for plan in plans}
+    selected: list[int] = []
+
+    def add(index: int) -> None:
+        if index in by_index and index not in selected and len(selected) < detail_limit:
+            selected.append(index)
+
+    started = list(plans[: max(0, min(launched, len(plans)))])
+    for plan in started[:2]:
+        add(plan.index)
+    for index, result in results.items():
+        if result.status != "ok":
+            add(index)
+            if len(selected) >= detail_limit:
+                break
+    for index in sorted(active)[:2]:
+        add(index)
+    for index in list(results.keys())[-2:]:
+        add(index)
+    for plan in started[-2:]:
+        add(plan.index)
+
+    rows: list[ProgressRow] = []
+    for index in sorted(selected):
+        plan = by_index[index]
+        result = results.get(index)
+        if result is not None:
+            rows.append(
+                ProgressRow(
+                    index=index,
+                    mac=plan.mac,
+                    state=result.status,
+                    ip=result.ip or "-",
+                    latency_ms=result.latency_ms,
+                )
+            )
+        elif index in active:
+            item = active[index]
+            rows.append(
+                ProgressRow(
+                    index=index,
+                    mac=plan.mac,
+                    state=item.state,
+                    ip=item.offered_ip or "-",
+                    latency_ms=None,
+                )
+            )
+        else:
+            rows.append(ProgressRow(index=index, mac=plan.mac, state="queued"))
+
+    leased = sum(1 for result in results.values() if result.status == "ok")
+    failed = len(results) - leased
+    return ProgressSnapshot(
+        elapsed_s=elapsed_s,
+        started=launched,
+        leased=leased,
+        failed=failed,
+        pending=len(pending),
+        total=len(plans),
+        rows=tuple(rows),
+    )
+
+
 def simulate(
     config: FleetConfig,
     transport: Transport | None = None,
     clock: Callable[[], float] = time.monotonic,
+    on_progress: Callable[[ProgressSnapshot], None] | None = None,
+    progress_interval: float = 0.0,
 ) -> FleetReport:
     plans = make_plans(config)
     own_transport = transport is None
     if transport is None:
         transport = PacketSocket(config.iface)
+    if progress_interval < 0 or not math.isfinite(progress_interval):
+        raise ValueError("progress interval must be zero or a positive number")
 
     pending: dict[int, _Pending] = {}
     results: dict[int, ClientResult] = {}
@@ -461,6 +638,7 @@ def simulate(
     start_time = clock()
     next_spawn = start_time
     interval = (1.0 / config.rate) if config.rate > 0 else 0.0
+    last_progress = start_time - progress_interval if progress_interval > 0 else start_time
 
     def finish(pending_item: _Pending, result: ClientResult) -> None:
         results[pending_item.plan.index] = result
@@ -635,6 +813,22 @@ def simulate(
                         ),
                     )
 
+            if (
+                on_progress is not None
+                and progress_interval > 0
+                and now - last_progress >= progress_interval
+            ):
+                on_progress(
+                    build_progress_snapshot(
+                        plans,
+                        results,
+                        pending,
+                        launched,
+                        max(0.0, now - start_time),
+                    )
+                )
+                last_progress = now
+
             if launched >= total and not pending:
                 break
 
@@ -680,6 +874,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--retries", type=int, default=2, help="retries per phase after the first attempt")
     parser.add_argument("--seed", type=int, default=None, help="seed transaction IDs for repeatable runs")
     parser.add_argument("--json-out", type=Path, default=None, help="write per-client results as JSON")
+    parser.add_argument(
+        "--progress-interval",
+        type=float,
+        default=1.0,
+        metavar="SECONDS",
+        help="seconds between live progress tables; 0 disables live progress (default: 1.0)",
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="suppress live progress tables; the final summary is still printed",
+    )
     parser.add_argument("--dry-run", action="store_true", help="print identities and sample packet without sending")
     return parser
 
@@ -701,6 +907,8 @@ def main(argv: list[str] | None = None) -> int:
             seed=args.seed,
         )
         plans = make_plans(config)
+        if not math.isfinite(args.progress_interval) or args.progress_interval < 0:
+            raise ValueError("--progress-interval must be zero or a positive number")
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -708,6 +916,41 @@ def main(argv: list[str] | None = None) -> int:
         first = plans[0]
         last = plans[-1]
         frame = build_discover(first.mac_bytes, first.xid, client_id=config.client_id, broadcast=config.broadcast)
+        print("dhcp-sim raw dry-run")
+        print(
+            "\n".join(
+                format_table(
+                    ["setting", "value"],
+                    [
+                        ["interface", config.iface],
+                        ["clients", config.count],
+                        ["start_index", config.start_index],
+                        ["base_mac", config.base_mac],
+                        ["first_mac", first.mac],
+                        ["last_mac", last.mac],
+                        ["rate", config.rate],
+                        ["timeout_s", config.timeout],
+                        ["retries", config.retries],
+                        ["client_id", "yes" if config.client_id else "no"],
+                        ["broadcast", "yes" if config.broadcast else "no"],
+                    ],
+                    "<>",
+                )
+            )
+        )
+        print()
+        print("Sample clients")
+        sample_plans = plans if len(plans) <= 5 else [*plans[:2], *plans[-3:]]
+        print(
+            "\n".join(
+                format_table(
+                    ["index", "mac"],
+                    [[plan.index, plan.mac] for plan in sample_plans],
+                    "><",
+                )
+            )
+        )
+        print()
         print(f"dry-run: {len(plans)} clients on {config.iface}")
         print(f"first_mac={first.mac}")
         print(f"last_mac={last.mac}")
@@ -721,19 +964,22 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: cannot write JSON report {args.json_out}: {exc}", file=sys.stderr)
             return 2
 
+    progress_interval = 0.0 if args.quiet else args.progress_interval
+    renderer = LiveProgressRenderer() if progress_interval > 0 else None
     try:
-        report = simulate(config)
+        report = simulate(
+            config,
+            on_progress=renderer,
+            progress_interval=progress_interval,
+        )
     except OSError as exc:
         print(f"error: cannot use raw socket on {config.iface}: {exc}", file=sys.stderr)
         return 2
 
+    if renderer is not None:
+        renderer.finish()
+    print(format_summary_report(report))
     summary = report.summary()
-    print(
-        f"clients={summary['total']} ok={summary['ok']} failed={summary['failed']} "
-        f"duration_s={summary['duration_s']}"
-    )
-    for status, count in sorted(summary["failures_by_status"].items()):
-        print(f"  {status}: {count}")
     if args.json_out is not None:
         try:
             args.json_out.write_text(json.dumps(report.to_dict(), indent=2) + "\n")
