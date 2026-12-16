@@ -182,6 +182,8 @@ python3 -m py_compile dhcp-sim lib/*.py
 
 The tests cover MAC generation and caps, DHCP frame encoding/decoding including malformed packets, an in-memory DORA handshake and timeout path, JSON report shape, pure progress/summary table rendering, non-TTY progress rendering, dry-run tables/footers for all subcommands, shared validation, and mocked macvlan status/down/up/rollback behavior. The live raw-socket and macvlan paths require a privileged lab interface, so verify them there after any change to packet handling, status parsing, or command construction.
 
+For a repeatable non-dry-run lab inside a rootless Podman container, including the fake DHCP server network, expected leases, timeout checks, cleanup, and caveats, see [TESTING.md](TESTING.md).
+
 ## Layout
 
 - `dhcp-sim`: Python executable entry point. Adds the repo to `sys.path` and calls the package dispatcher.
@@ -191,5 +193,7 @@ The tests cover MAC generation and caps, DHCP frame encoding/decoding including 
 - `lib/perfdhcp.py`: argument validation for the `perfdhcp` wrapper, configuration table, and command construction.
 - `lib/macvlan.py`: macvlan namespace lifecycle, tables, rollback, process cleanup, and status parsing.
 - `tests/test_cli.py`: unit tests, a fake DHCP transport, and mocked macvlan action tests.
+- `tests/lab/fake_dhcp_server.py`: minimal stdlib DHCPv4 server for the fake-network lab.
+- `TESTING.md`: repeatable fake-network non-dry-run test steps in an isolated Podman container.
 - `docs/screenshots/`: rendered dry-run terminal screenshots.
 - `AGENTS.md`: repo instructions for coding agents.

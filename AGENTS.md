@@ -15,7 +15,7 @@ python3 -m unittest discover -s tests -v
 python3 -m py_compile dhcp-sim lib/*.py
 ```
 
-These checks do not require root, raw sockets, `perfdhcp`, or a live interface. The real `raw` and `macvlan` paths need a privileged lab machine; say so instead of claiming live verification from unit tests alone. To inspect output and command construction without a network, use:
+These checks do not require root, raw sockets, `perfdhcp`, or a live interface. The real `raw` and `macvlan` paths need a privileged lab machine; say so instead of claiming live verification from unit tests alone. For a repeatable non-dry-run fake-network smoke test inside an isolated rootless Podman container, follow [TESTING.md](TESTING.md), which uses `tests/lab/fake_dhcp_server.py` and does not touch host interfaces. To inspect output and command construction without a network, use:
 
 ```bash
 ./dhcp-sim raw --dry-run --count 3
@@ -34,6 +34,8 @@ These checks do not require root, raw sockets, `perfdhcp`, or a live interface. 
 - `lib/perfdhcp.py` owns `perfdhcp` argument parsing/validation, configuration/preflight table, argv construction, and exec behavior.
 - `lib/macvlan.py` owns macvlan argument validation, configuration/plan/progress/status/down tables, namespace lifecycle, preflight conflict checks, rollback, signal escalation, and leftover host interface cleanup.
 - `tests/test_cli.py` owns behavior tests. `FakeDhcpServer` provides an in-memory transport with a fake clock so the DORA state machine, retry path, and progress snapshots run without a network; rendering tests cover table alignment and non-TTY output; mocked tests cover macvlan status/down/up/rollback.
+- `tests/lab/fake_dhcp_server.py` is the minimal stdlib DHCPv4 server used by the fake-network smoke test; it handles both raw-client port 68 traffic and `perfdhcp` port 67 traffic.
+- `TESTING.md` owns the step-by-step non-dry-run fake-network test procedure in an isolated rootless Podman container, including expected results and lab-only caveats.
 - `README.md` owns user-facing usage and the validation checklist. Keep CLI help, README examples, and tests in sync when flags or output tables change.
 
 ## Invariants to preserve
