@@ -121,6 +121,8 @@ class PacketTests(unittest.TestCase):
         config = fleet.FleetConfig(count=1000)
         self.assertEqual(config.lease_time, 600)
         self.assertFalse(config.release)
+        self.assertEqual(config.release_repeat, 1)
+        self.assertEqual(config.release_rate, 0.0)
         with self.assertRaises(ValueError):
             fleet.FleetConfig(count=1001)
         with self.assertRaises(ValueError):
@@ -133,6 +135,16 @@ class PacketTests(unittest.TestCase):
             fleet.FleetConfig(count=1, lease_time=0x100000000)
         with self.assertRaises(ValueError):
             fleet.FleetConfig(count=1, rate=5e-324)
+        with self.assertRaises(ValueError):
+            fleet.FleetConfig(count=1, release_repeat=0)
+        with self.assertRaises(ValueError):
+            fleet.FleetConfig(count=1, release_repeat=1001)
+        with self.assertRaises(ValueError):
+            fleet.FleetConfig(count=1, release_repeat=2)
+        with self.assertRaises(ValueError):
+            fleet.FleetConfig(count=1, release_rate=1.0)
+        with self.assertRaises(ValueError):
+            fleet.FleetConfig(count=1, release=True, release_rate=5e-324)
 
     def test_lease_time_request_option_default_and_custom(self) -> None:
         mac = bytes.fromhex("020000000001")
@@ -354,6 +366,37 @@ class SimulationTests(unittest.TestCase):
         first_release = types.index(fleet.MSG_RELEASE)
         self.assertTrue(all(message_type != fleet.MSG_RELEASE for message_type in types[:first_release]))
         self.assertEqual(types[first_release:], [fleet.MSG_RELEASE, fleet.MSG_RELEASE])
+
+    def test_release_repeat_and_rate_burst(self) -> None:
+        class WaitingServer(FakeDhcpServer):
+            def __init__(self) -> None:
+                super().__init__()
+                self.waits: list[float] = []
+
+            def wait(self, timeout: float) -> None:
+                self.waits.append(timeout)
+                super().wait(timeout)
+
+        server = WaitingServer()
+        config = fleet.FleetConfig(
+            count=2,
+            rate=0.0,
+            timeout=0.5,
+            retries=0,
+            seed=11,
+            release=True,
+            release_repeat=3,
+            release_rate=10.0,
+        )
+        report = fleet.simulate(config, transport=server, clock=server.clock)
+        self.assertEqual(report.summary()["release"], {"attempted": 6, "sent": 6, "failed": 0})
+        releases = [packet for packet in server.sent if packet["message_type"] == fleet.MSG_RELEASE]
+        self.assertEqual(len(releases), 6)
+        self.assertEqual([packet["ciaddr"] for packet in releases].count("192.0.2.1"), 3)
+        self.assertEqual([packet["ciaddr"] for packet in releases].count("192.0.2.2"), 3)
+        self.assertEqual(len(server.waits), 5)
+        for wait in server.waits:
+            self.assertAlmostEqual(wait, 0.1, places=3)
 
     def test_release_skips_failed_clients(self) -> None:
         class DropSecondClient(FakeDhcpServer):
@@ -879,7 +922,7 @@ class CliTests(unittest.TestCase):
     def test_raw_progress_flags_and_validation(self) -> None:
         help_result = self.run_cli("raw", "--help")
         self.assertEqual(help_result.returncode, 0)
-        for flag in ("--progress-interval", "--quiet", "--lease-time", "--release"):
+        for flag in ("--progress-interval", "--quiet", "--lease-time", "--release", "--release-repeat", "--release-rate"):
             self.assertIn(flag, help_result.stdout)
         quiet = self.run_cli("raw", "--dry-run", "--quiet", "--count", "1")
         self.assertEqual(quiet.returncode, 0, quiet.stderr)
@@ -887,14 +930,30 @@ class CliTests(unittest.TestCase):
         self.assertEqual(invalid.returncode, 2)
         self.assertIn("progress-interval", invalid.stderr)
         release = self.run_cli(
-            "raw", "--dry-run", "--count", "2", "--lease-time", "120", "--release"
+            "raw", "--dry-run", "--count", "2", "--lease-time", "120", "--release",
+            "--release-repeat", "5", "--release-rate", "100",
         )
         self.assertEqual(release.returncode, 0, release.stderr)
         self.assertRegex(release.stdout, r"lease_time_s\s+120")
         self.assertRegex(release.stdout, r"release\s+yes")
+        self.assertRegex(release.stdout, r"release_repeat\s+5")
+        self.assertRegex(release.stdout, r"release_rate\s+100")
         bad_lease = self.run_cli("raw", "--dry-run", "--count", "1", "--lease-time", "0")
         self.assertEqual(bad_lease.returncode, 2)
         self.assertIn("lease time must be between", bad_lease.stderr)
+        repeat_without_release = self.run_cli("raw", "--dry-run", "--count", "1", "--release-repeat", "2")
+        self.assertEqual(repeat_without_release.returncode, 2)
+        self.assertIn("require --release", repeat_without_release.stderr)
+        bad_repeat = self.run_cli(
+            "raw", "--dry-run", "--count", "1", "--release", "--release-repeat", "1001"
+        )
+        self.assertEqual(bad_repeat.returncode, 2)
+        self.assertIn("release repeat must be between", bad_repeat.stderr)
+        bad_release_rate = self.run_cli(
+            "raw", "--dry-run", "--count", "1", "--release", "--release-rate", "5e-324"
+        )
+        self.assertEqual(bad_release_rate.returncode, 2)
+        self.assertIn("release rate is too small", bad_release_rate.stderr)
 
     def test_raw_rejects_bad_config(self) -> None:
         result = self.run_cli("raw", "--dry-run", "--count", "0")

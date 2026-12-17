@@ -159,6 +159,20 @@ echo "raw_release_exit=$?"   # expect 0
 podman exec dhcp-lab sh -c 'grep "type=7->release" /tmp/server-raw.log | tail -5'
 ```
 
+To exercise release load, repeat each client's release and pace the burst. Two clients with 25 copies generate 50 release frames at 500 per second; the summary should show `attempted 50`, `sent 50`, `failed 0`, and the fake server should log 50 new `type=7->` events (first release accepted, duplicates ignored), which is 52 total lines including the two earlier releases:
+
+```bash
+podman exec dhcp-lab env PATH="$LAB_PATH" \
+  nsenter --net=/var/run/netns/rawclient sh -c '
+    cd /repo &&
+    ./dhcp-sim raw --iface rawcli --count 2 --start-index 30 --rate 10 \
+      --timeout 1.5 --release --release-repeat 25 --release-rate 500 --quiet
+  '
+echo "raw_release_load_exit=$?"   # expect 0
+
+podman exec dhcp-lab sh -c 'grep -c "type=7->" /tmp/server-raw.log'
+```
+
 ## 5. macvlan checks
 
 Create three real namespaces with `dhclient` leases. Expect exit `0`, three `leased` rows in `status`, and no leftover namespaces or host interfaces after `down --release`:

@@ -131,7 +131,7 @@ out=$(podman exec "$CONTAINER" env PATH="$LAB_PATH" \
     ip link del dead0
     exit $rc
   ' 2>&1); rc=$?
-record "$rc" "raw timeout path reports failure"
+check "raw timeout path exits 1" test "$rc" -eq 1
 check "raw timeout summary reports timeout" sh -c \
   'test "$1" -eq 1 && printf "%s" "$2" | grep -q "timeout" && printf "%s" "$2" | grep -q "no offer after 1 attempts"' _ "$rc" "$out"
 
@@ -146,6 +146,19 @@ check "raw --release prints release table" sh -c \
   'printf "%s" "$1" | grep -q "DHCP release" && printf "%s" "$1" | grep -Eq "^[[:space:]]+2[[:space:]]+2[[:space:]]+0$"' _ "$out"
 check "fake raw server logged 2 releases" sh -c \
   'test "$(podman exec "$1" sh -c "grep -c \"type=7->released\" /tmp/server-raw.log")" -eq 2' _ "$CONTAINER"
+
+# 3b. Raw release load: 5 clients x 10 copies, paced at 500/s = 50 frames
+before=$(podman exec "$CONTAINER" sh -c 'grep -c "type=7->" /tmp/server-raw.log')
+out=$(podman exec "$CONTAINER" env PATH="$LAB_PATH" \
+  nsenter --net=/var/run/netns/rawclient sh -c '
+    cd /repo && ./dhcp-sim raw --iface rawcli --count 5 --start-index 30 --rate 20 \
+      --timeout 2 --release --release-repeat 10 --release-rate 500 --quiet
+  ' 2>&1); rc=$?
+record "$rc" "raw release-load run exits 0"
+check "raw release load reports 50/50/0" sh -c \
+  'printf "%s" "$1" | grep -q "DHCP release" && printf "%s" "$1" | grep -Eq "^[[:space:]]+50[[:space:]]+50[[:space:]]+0$"' _ "$out"
+after=$(podman exec "$CONTAINER" sh -c 'grep -c "type=7->" /tmp/server-raw.log')
+record "$([ $((after - before)) -eq 50 ]; echo $?)" "raw release load logged 50 release frames"
 
 # 4. macvlan up/status/down --release
 out=$(podman exec "$CONTAINER" env PATH="$LAB_PATH" sh -c \

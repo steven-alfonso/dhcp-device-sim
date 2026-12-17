@@ -7,6 +7,7 @@ from typing import Sequence
 
 MAX_CLIENTS = 1000
 MAX_CLIENT_INDEX = 0xFFFFFF
+MAX_RELEASE_REPEAT = 1000
 
 
 def mac_to_int(text: str) -> int:

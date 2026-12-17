@@ -16,7 +16,13 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable, Protocol, Sequence, TextIO
 
-from .common import MAX_CLIENTS, MAX_CLIENT_INDEX, client_mac, format_table
+from .common import (
+    MAX_CLIENTS,
+    MAX_CLIENT_INDEX,
+    MAX_RELEASE_REPEAT,
+    client_mac,
+    format_table,
+)
 
 ETH_P_ALL = 0x0003
 ETH_P_IP = 0x0800
@@ -346,6 +352,8 @@ class FleetConfig:
     seed: int | None = None
     release: bool = False
     lease_time: int = 600
+    release_repeat: int = 1
+    release_rate: float = 0.0
 
     def __post_init__(self) -> None:
         if not self.iface:
@@ -375,6 +383,19 @@ class FleetConfig:
             raise ValueError("seed must be zero or positive")
         if not 1 <= self.lease_time <= 0xFFFFFFFF:
             raise ValueError("lease time must be between 1 and 4294967295 seconds")
+        if not 1 <= self.release_repeat <= MAX_RELEASE_REPEAT:
+            raise ValueError(f"release repeat must be between 1 and {MAX_RELEASE_REPEAT}")
+        if not math.isfinite(self.release_rate) or self.release_rate < 0:
+            raise ValueError("release rate must be zero or a positive number")
+        if self.release_rate > 0:
+            try:
+                release_interval = 1.0 / self.release_rate
+            except OverflowError as exc:
+                raise ValueError("release rate is too small") from exc
+            if not math.isfinite(release_interval):
+                raise ValueError("release rate is too small")
+        if not self.release and (self.release_repeat != 1 or self.release_rate != 0):
+            raise ValueError("--release-repeat and --release-rate require --release")
         client_mac(self.base_mac, self.start_index)
         client_mac(self.base_mac, self.start_index + self.count - 1)
 
@@ -924,24 +945,31 @@ def simulate(
             transport.wait(min(wait, 1.0))
 
         if config.release:
+            release_interval = (1.0 / config.release_rate) if config.release_rate > 0 else 0.0
+            next_release = clock()
             for plan in plans:
                 result = results.get(plan.index)
                 if result is None or result.status != "ok" or not result.ip or not result.server_id:
                     continue
-                release_attempted += 1
-                frame = build_release(
-                    plan.mac_bytes,
-                    plan.xid,
-                    result.ip,
-                    result.server_id,
-                    lease_server_macs.get(plan.index, BROADCAST_MAC),
-                    client_id=config.client_id,
-                )
-                try:
-                    transport.send(frame)
-                    release_sent += 1
-                except OSError:
-                    release_failed += 1
+                for _attempt in range(config.release_repeat):
+                    if release_interval > 0:
+                        while clock() < next_release:
+                            transport.wait(min(next_release - clock(), 1.0))
+                        next_release = clock() + release_interval
+                    release_attempted += 1
+                    frame = build_release(
+                        plan.mac_bytes,
+                        plan.xid,
+                        result.ip,
+                        result.server_id,
+                        lease_server_macs.get(plan.index, BROADCAST_MAC),
+                        client_id=config.client_id,
+                    )
+                    try:
+                        transport.send(frame)
+                        release_sent += 1
+                    except OSError:
+                        release_failed += 1
     finally:
         if own_transport:
             transport.close()
@@ -997,6 +1025,20 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="send DHCPRELEASE for successful leases after the run completes",
     )
+    parser.add_argument(
+        "--release-repeat",
+        type=int,
+        default=1,
+        metavar="N",
+        help=f"copies of each DHCPRELEASE to send for release-load testing, 1-{MAX_RELEASE_REPEAT} (default: 1; requires --release)",
+    )
+    parser.add_argument(
+        "--release-rate",
+        type=float,
+        default=0.0,
+        metavar="RATE",
+        help="DHCPRELEASE frames per second; 0 sends a burst (default: 0; requires --release)",
+    )
     parser.add_argument("--json-out", type=Path, default=None, help="write per-client results as JSON")
     parser.add_argument(
         "--progress-interval",
@@ -1031,6 +1073,8 @@ def main(argv: list[str] | None = None) -> int:
             seed=args.seed,
             release=args.release,
             lease_time=args.lease_time,
+            release_repeat=args.release_repeat,
+            release_rate=args.release_rate,
         )
         plans = make_plans(config)
         if not math.isfinite(args.progress_interval) or args.progress_interval < 0:
@@ -1065,6 +1109,8 @@ def main(argv: list[str] | None = None) -> int:
                         ["retries", config.retries],
                         ["lease_time_s", config.lease_time],
                         ["release", "yes" if config.release else "no"],
+                        ["release_repeat", config.release_repeat],
+                        ["release_rate", config.release_rate],
                         ["client_id", "yes" if config.client_id else "no"],
                         ["broadcast", "yes" if config.broadcast else "no"],
                     ],

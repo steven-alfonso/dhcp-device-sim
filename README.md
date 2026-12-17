@@ -50,6 +50,12 @@ sudo ./dhcp-sim raw --iface eth0 --count 100 --no-client-id
 
 # Request the default 10-minute lease and send DHCPRELEASE after the run
 sudo ./dhcp-sim raw --iface eth0 --count 100 --lease-time 600 --release
+
+# Release-load test: 1000 leases, 100 releases each (100,000 frames), paced at 500/s
+sudo ./dhcp-sim raw --iface eth0 --count 1000 --release --release-repeat 100 --release-rate 500
+
+# Unpaced release burst for overload/smoke testing (local socket may limit huge bursts)
+sudo ./dhcp-sim raw --iface eth0 --count 1000 --release --release-repeat 10
 ```
 
 #### `dhcp-sim raw` arguments
@@ -66,7 +72,9 @@ sudo ./dhcp-sim raw --iface eth0 --count 100 --lease-time 600 --release
 | `--timeout TIMEOUT` | `2.0` | Seconds to wait for each Offer or Ack before retrying or timing out. Must be finite and positive. |
 | `--retries N` | `2` | Retries per phase (Discover and Request) after the first attempt. Non-negative integer; total attempts per phase are at most `N + 1`. |
 | `--lease-time SECONDS` | `600` | Requested lease duration, 10 minutes by default. Integer from `1` through `4294967295`; sent as DHCP option 51 in Discover and Request. The server may grant a different duration, which is reported as each client's `lease_time`. |
-| `--release` | off | After all exchanges complete, send a DHCPRELEASE (message type 7, `ciaddr` set to the leased IP, option 54 set to the server ID, option 61 when Client ID is enabled) for each successful lease, unicast to that server. The summary prints an attempted/sent/failed release table, and JSON `summary` gains a `release` object when this flag is used. A release send failure makes the command exit `1`. Releases can be lost, so they are cleanup best-effort, not a guarantee. |
+| `--release` | off | After all exchanges complete, send a DHCPRELEASE (message type 7, `ciaddr` set to the leased IP, option 54 set to the server ID, option 61 when Client ID is enabled) for each successful lease, unicast to that server. The summary prints an attempted/sent/failed release table, and JSON `summary` gains a `release` object when this flag is used. Counts cover all release frames sent, so they multiply with `--release-repeat`. A release send failure makes the command exit `1`. Releases can be lost, so they are cleanup best-effort, not a guarantee. |
+| `--release-repeat N` | `1` | Number of copies of each successful client's DHCPRELEASE to send, from `1` through `1000`. Requires `--release`. Intended for release-load and server-overload testing; repeated releases use the same client identity and lease address. With 1000 clients and repeat 1000, this can generate up to 1,000,000 release frames. |
+| `--release-rate RATE` | `0.0` | DHCPRELEASE frames per second. Must be finite and non-negative; `0` sends as fast as possible as a burst, while a positive value paces release traffic (for example `500` releases/sec). Requires `--release`. Very small positive values whose interval is not representable are rejected. Use pacing for large release storms so the client's local send buffer is not the bottleneck. |
 | `--seed N` | none | Non-negative integer seed for repeatable transaction IDs. Without it, random transaction IDs are generated. |
 | `--json-out PATH` | none | Write per-client JSON report. Parent directories are created; the path is validated before sending traffic. An unwritable path or directory exits `2`. |
 | `--progress-interval SECONDS` | `1.0` | Seconds between live progress tables. Non-negative finite number; `0` disables live progress. |
@@ -172,6 +180,7 @@ The first two send raw frames with spoofed MACs and do not configure IP addresse
 - The gateway's ARP/ND cache and neighbor table can hold the clients. Send traffic from `macvlan` namespaces first, because idle DHCP clients may not populate the gateway's ARP table.
 - Test DHCP relay paths with relay agents in the path when validating option 82, giaddr, or routed deployments.
 - Use `dhcp-sim raw --release` or `dhcp-sim macvlan down --release` to free leases promptly when cleaning up; releases can be lost, so keep test-scope lease times short (10 minutes is the default requested/lab setting) and clear or reset test leases between runs.
+- To validate DHCP server release handling under load, combine `raw --release` with `--release-repeat` and optionally `--release-rate`. Watch server CPU/memory/responsiveness, whether every release is logged or rate-limited cleanly, whether leased pool capacity is freed, and whether the server remains responsive to fresh Discover/Request traffic after the burst. Duplicate releases for an already-released lease should be handled gracefully by the server.
 - Clear test leases or wait for expiry between runs so repeated runs measure the same starting state.
 
 ## Screenshots
