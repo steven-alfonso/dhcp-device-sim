@@ -398,6 +398,23 @@ class SimulationTests(unittest.TestCase):
         for wait in server.waits:
             self.assertAlmostEqual(wait, 0.1, places=3)
 
+    def test_release_repeat_default_burst_sends_all_copies(self) -> None:
+        server = FakeDhcpServer()
+        config = fleet.FleetConfig(
+            count=1,
+            rate=0.0,
+            timeout=0.5,
+            retries=0,
+            seed=12,
+            release=True,
+            release_repeat=5,
+        )
+        report = fleet.simulate(config, transport=server, clock=server.clock)
+        self.assertEqual(report.summary()["release"], {"attempted": 5, "sent": 5, "failed": 0})
+        releases = [packet for packet in server.sent if packet["message_type"] == fleet.MSG_RELEASE]
+        self.assertEqual(len(releases), 5)
+        self.assertTrue(all(packet["ciaddr"] == "192.0.2.1" for packet in releases))
+
     def test_release_skips_failed_clients(self) -> None:
         class DropSecondClient(FakeDhcpServer):
             def send(self, frame: bytes) -> None:
@@ -694,6 +711,27 @@ class MacvlanActionTests(unittest.TestCase):
             self.assertEqual(macvlan.run_down(args), 0)
         remove.assert_called_once_with("lab1")
 
+    def test_down_retains_files_when_namespace_delete_fails(self) -> None:
+        args = self.parse_macvlan("down", "--count", "1", "--prefix", "lab")
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(macvlan, "_netns_names", return_value={"lab1"}),
+            mock.patch.object(macvlan, "_host_link_names", return_value=set()),
+            mock.patch.object(macvlan, "_netns_pids", return_value=[]),
+            mock.patch.object(macvlan, "_terminate_pids"),
+            mock.patch.object(macvlan, "_remove_dhclient_files") as remove,
+            mock.patch.object(
+                macvlan,
+                "_run_capture",
+                return_value=subprocess.CompletedProcess(["ip"], 1, "", "busy"),
+            ),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(stderr),
+        ):
+            self.assertEqual(macvlan.run_down(args), 1)
+        remove.assert_not_called()
+        self.assertIn("ip netns del lab1", stderr.getvalue())
+
     def test_down_release_skipped_for_non_dhclient(self) -> None:
         args = self.parse_macvlan("down", "--count", "1", "--prefix", "lab", "--release")
         calls: list[list[str]] = []
@@ -944,6 +982,9 @@ class CliTests(unittest.TestCase):
         repeat_without_release = self.run_cli("raw", "--dry-run", "--count", "1", "--release-repeat", "2")
         self.assertEqual(repeat_without_release.returncode, 2)
         self.assertIn("require --release", repeat_without_release.stderr)
+        rate_without_release = self.run_cli("raw", "--dry-run", "--count", "1", "--release-rate", "10")
+        self.assertEqual(rate_without_release.returncode, 2)
+        self.assertIn("require --release", rate_without_release.stderr)
         bad_repeat = self.run_cli(
             "raw", "--dry-run", "--count", "1", "--release", "--release-repeat", "1001"
         )
@@ -1084,6 +1125,14 @@ class CliTests(unittest.TestCase):
         bad_mac = subprocess.run(base + ["--server-mac", "bad"], text=True, capture_output=True, check=False)
         self.assertEqual(bad_mac.returncode, 2)
         self.assertIn("--server-mac must be", bad_mac.stderr)
+        bad_pool = subprocess.run(
+            [*base[:6], "--pool-start", "192.0.2.200", "--pool-end", "192.0.2.100"],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(bad_pool.returncode, 2)
+        self.assertIn("--pool-start must not be greater than --pool-end", bad_pool.stderr)
 
     def test_macvlan_up_down_status_dry_run(self) -> None:
         up = self.run_cli(
